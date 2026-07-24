@@ -711,16 +711,22 @@ class Engine:
         self._expand(best, mapping[best], delimiter)
 
     @staticmethod
-    def _wait_for_modifiers_released(timeout=0.12, interval=0.005):
-        """Shift/Ctrl/Alt/Win이 물리적으로 눌려 있으면 아주 짧게(기본 120ms) 기다린다.
+    def _wait_for_modifiers_released(timeout=0.4, interval=0.005):
+        """Shift/Ctrl/Alt/Win이 물리적으로 눌려 있으면 짧게(기본 400ms) 기다린다.
 
         약어 자체가 Shift가 필요한 문자로 끝나는 경우(예: '.>>'의 '>'), 매칭되는 바로
-        그 순간에는 Shift가 눌려 있는 게 당연하다 — 보통 수십 ms 안에 자연스럽게
+        그 순간에는 Shift가 눌려 있는 게 당연하다 — 보통 수십~수백 ms 안에 자연스럽게
         떼어진다. 여기서 짧게 기다렸다가 진행하면 뒤따르는 백스페이스/커서이동이
         Shift+Backspace, Shift+Left(선택) 등으로 해석되는 사고를 막으면서도, 시간이
         걸리는 건 이 짧은 대기뿐이라 "나중에 엉뚱한 시점/위치에서 실행"되는 문제가
         생기지 않는다. 시간 안에 안 풀리면 이번 확장은 포기한다(False) — 무기한
         기다리지 않는다.
+
+        타임아웃은 120ms로 시작했으나, 약어가 Shift가 필요한 문자로 "두 번 연속" 끝나는
+        경우(`;>>` → `>`+`>` 처럼 Shift를 계속 누른 채 같은 키를 두 번 눌러야 하는 조합)
+        실제로는 사용자가 두 키를 다 떼는 데 120ms를 넘기는 일이 흔해, 확장이 아무
+        피드백 없이 조용히 취소되는 문제가 있었다. 400ms로 늘려 이런 조합에서도
+        안정적으로 풀리도록 한다.
         """
         deadline = time.monotonic() + timeout
         while any_modifier_physically_down():
@@ -777,6 +783,8 @@ class Engine:
         try:
             if not self._wait_for_modifiers_released():
                 # 수정키를 계속 누르고 있어 안전하게 이번 확장을 포기한다.
+                print(f"[engine] '{abbr}' 확장 포기: 수정키(Shift/Ctrl/Alt/Win)가 "
+                      "제한 시간 안에 떨어지지 않았습니다.")
                 self._finish_expand()
                 return
 
