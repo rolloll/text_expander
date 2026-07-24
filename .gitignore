@@ -1,0 +1,20 @@
+# 빌드 산출물 (build.bat이 매번 새로 생성 — README 참고)
+dist/
+build/
+releases/
+VERSION
+_version.py
+version_info.txt
+__pycache__/
+*.pyc
+
+# 사용자 개인 데이터 (실행하면 store.py의 DEFAULT_SNIPPETS로 자동 생성됨)
+settings.json
+snippets.json
+snippets_*.json
+snippets.json.migrated
+_lang_txn.json
+*.corrupt-*
+*.removed-*
+*.new
+*.tmp

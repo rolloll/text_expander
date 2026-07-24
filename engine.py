@@ -1,0 +1,978 @@
+"""텍스트 대치 핵심 엔진.
+
+동작 원리
+---------
+1. keyboard 라이브러리로 전역 키보드 후크를 걸어 입력을 버퍼에 쌓는다.
+2. 버퍼 끝이 등록된 약어와 일치하면(instant 모드) 또는 구분자 입력 시(delimiter 모드)
+   해당 약어를 확장한다.
+3. 확장 = [백스페이스 + 유니코드 텍스트 + 커서이동]을 하나의 SendInput 배치로 한 번에 전송.
+   클립보드를 전혀 거치지 않으므로 사용자의 클립보드 내용을 건드리지 않는다.
+4. 마우스 클릭, 포커스 창/컨트롤 변경, 인식되지 않는 키 입력이 감지되면 버퍼를 즉시
+   리셋한다 — 다른 위치/창에서 이어 타이핑해도 이전 입력이 실수로 확장되지 않도록 한다.
+5. IMM32로 확인 가능한 경우에 한해, 한글 등 네이티브 IME 조합 모드일 때는 확장을
+   취소한다 — 물리 키 개수와 화면에 보이는 글자 수가 다르므로 백스페이스 개수를
+   신뢰할 수 없기 때문이다.
+
+한글 관련 주의
+--------------
+Windows 저수준 키보드 후크는 IME가 조합하기 '전'의 물리 키를 본다. 따라서 한글로 직접
+타이핑하는 약어는 잡히지 않는다. 약어는 라틴/기호(예: ';addr')로 두고, 확장 결과에
+한글을 넣는 방식을 권장한다. (확장 텍스트의 한글은 완벽히 지원된다.)
+
+5)의 IME 조합 감지는 어디까지나 "확인 가능할 때만 막는" 보조 안전장치이지, 이것에
+의존해서는 안 된다. 한글 Windows에서는 시스템 기본 레이아웃 자체가 IME라서 대부분의
+창이 `ImmIsIME`상 "IME 레이아웃"으로 잡히고, 게다가 Windows 8 이후 대부분의 앱(터미널,
+크롬/엣지, 워드 등)은 TSF를 써서 레거시 IMM32 컨텍스트를 아예 만들지 않는다. 그래서
+컨텍스트를 못 구하는 게 아주 흔한 정상 상황이며, 이 경우 "조합 중인지 알 수 없음"을
+차단으로 처리하면 한글 Windows에서 사실상 전체 기능이 죽어버린다(실제로 이 문제가
+있었다). 따라서 컨텍스트를 못 구하면 막지 않고, 실제로 컨텍스트를 얻었는데 상태 조회
+자체가 실패하는 이례적인 경우에만 안전하게 막는다. 결국 약어를 기호로 시작하는 습관이
+여전히 1차적이고 가장 확실한 예방책이다.
+"""
+import ctypes
+from ctypes import wintypes
+import threading
+import time
+import datetime
+import traceback
+
+import keyboard
+import mouse
+import pyperclip
+
+# Shift와 함께 눌렀을 때 바뀌는 기호 (US 배열 기준, 한글 키보드도 물리적으로 동일)
+SHIFT_MAP = {
+    "1": "!", "2": "@", "3": "#", "4": "$", "5": "%", "6": "^", "7": "&",
+    "8": "*", "9": "(", "0": ")", "-": "_", "=": "+", "[": "{", "]": "}",
+    "\\": "|", ";": ":", "'": "\"", ",": "<", ".": ">", "/": "?", "`": "~",
+}
+
+_SHIFT_NAMES = ("shift", "left shift", "right shift")
+_CTRL_NAMES = ("ctrl", "left ctrl", "right ctrl")
+_ALT_NAMES = ("alt", "left alt", "right alt", "alt gr")
+
+# 구분자로 취급하는 문자 (delimiter 모드에서 확장 트리거).
+# Enter/Tab은 포함하지 않는다 — 우리 후크는 원본 키 입력을 가로채지 못하므로, 그
+# 키의 원래 동작(폼 제출/메시지 전송/포커스 이동 등)이 우리가 반응하기 전에 이미
+# 대상 앱에서 일어났을 수 있다. 그 뒤에 지우고 다시 채워 넣는 방식으로는 되돌릴 수
+# 없으므로 아예 트리거로 쓰지 않는다.
+DELIMITERS = set(" .,;:!?)]}\"'")
+
+MIN_BUFFER = 40  # 버퍼 기본/최소 길이. 등록된 약어 중 가장 긴 것에 맞춰 동적으로 늘어난다.
+
+
+# ---------------------------------------------------------------------------
+# Win32 API 바인딩
+# ---------------------------------------------------------------------------
+# use_last_error=True로 로드해야 ctypes.get_last_error()가 이 DLL 호출들이 남긴
+# 스레드-로컬 오류 코드를 신뢰성 있게 반영한다. windll.user32 처럼 캐시된 핸들로
+# 접근하면 이 플래그가 꺼진 상태라 GetLastError 값이 오래되거나 0으로 보일 수 있다.
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+imm32 = ctypes.WinDLL("imm32", use_last_error=True)
+
+_ULONG_PTR = ctypes.c_size_t  # dwExtraInfo는 포인터 크기의 불투명 값(ULONG_PTR)
+
+
+class _KeyBdInput(ctypes.Structure):
+    _fields_ = [("wVk", ctypes.c_ushort),
+                ("wScan", ctypes.c_ushort),
+                ("dwFlags", ctypes.c_ulong),
+                ("time", ctypes.c_ulong),
+                ("dwExtraInfo", _ULONG_PTR)]
+
+
+class _HardwareInput(ctypes.Structure):
+    _fields_ = [("uMsg", ctypes.c_ulong),
+                ("wParamL", ctypes.c_short),
+                ("wParamH", ctypes.c_ushort)]
+
+
+class _MouseInput(ctypes.Structure):
+    _fields_ = [("dx", ctypes.c_long),
+                ("dy", ctypes.c_long),
+                ("mouseData", ctypes.c_ulong),
+                ("dwFlags", ctypes.c_ulong),
+                ("time", ctypes.c_ulong),
+                ("dwExtraInfo", _ULONG_PTR)]
+
+
+class _InputUnion(ctypes.Union):
+    _fields_ = [("ki", _KeyBdInput), ("mi", _MouseInput), ("hi", _HardwareInput)]
+
+
+class _Input(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_ulong), ("union", _InputUnion)]
+
+
+class _RECT(ctypes.Structure):
+    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+
+class _GUIThreadInfo(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_ulong),
+        ("flags", ctypes.c_ulong),
+        ("hwndActive", ctypes.c_void_p),
+        ("hwndFocus", ctypes.c_void_p),
+        ("hwndCapture", ctypes.c_void_p),
+        ("hwndMenuOwner", ctypes.c_void_p),
+        ("hwndMoveSize", ctypes.c_void_p),
+        ("hwndCaret", ctypes.c_void_p),
+        ("rcCaret", _RECT),
+    ]
+
+
+user32.SendInput.argtypes = [ctypes.c_uint, ctypes.POINTER(_Input), ctypes.c_int]
+user32.SendInput.restype = ctypes.c_uint
+user32.GetForegroundWindow.restype = ctypes.c_void_p
+user32.GetGUIThreadInfo.argtypes = [ctypes.c_ulong, ctypes.POINTER(_GUIThreadInfo)]
+user32.GetGUIThreadInfo.restype = ctypes.c_bool
+user32.GetKeyboardLayout.argtypes = [ctypes.c_ulong]
+user32.GetKeyboardLayout.restype = ctypes.c_void_p
+user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+user32.GetWindowThreadProcessId.restype = ctypes.c_ulong
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.GetAsyncKeyState.restype = ctypes.c_short
+user32.MapVirtualKeyW.argtypes = [ctypes.c_uint, ctypes.c_uint]
+user32.MapVirtualKeyW.restype = ctypes.c_uint
+imm32.ImmIsIME.argtypes = [ctypes.c_void_p]
+imm32.ImmIsIME.restype = ctypes.c_bool
+imm32.ImmGetContext.argtypes = [ctypes.c_void_p]
+imm32.ImmGetContext.restype = ctypes.c_void_p
+imm32.ImmReleaseContext.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+imm32.ImmGetCompositionStringW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint]
+imm32.ImmGetCompositionStringW.restype = ctypes.c_long
+
+_INPUT_KEYBOARD = 1
+_KEYEVENTF_UNICODE = 0x0004
+_KEYEVENTF_KEYUP = 0x0002
+_MAPVK_VK_TO_VSC = 0
+_VK_BACK = 0x08
+_VK_TAB = 0x09
+_VK_RETURN = 0x0D
+_VK_LEFT = 0x25
+_VK_SHIFT = 0x10
+_VK_CONTROL = 0x11
+_VK_MENU = 0x12
+_VK_LWIN = 0x5B
+_VK_RWIN = 0x5C
+_GCS_COMPSTR = 0x0008
+_extra = ctypes.c_ulong(0)
+# 우리가 SendInput으로 보내는 모든 키 이벤트의 dwExtraInfo에 이 고유 마커 값(모듈
+# 전역 `_extra`의 메모리 주소)을 실어 보낸다. 아래 SelfEventMonitor가 이 값을 읽어
+# 실제 물리 입력과 우리 자신이 보낸 이벤트를 구분한다.
+_SELF_EVENT_MARKER = ctypes.addressof(_extra)
+_scan_code_cache = {}
+
+
+def _scan_code_for(vk):
+    """VK 코드에 대응하는 하드웨어 스캔 코드를 조회(캐시)한다.
+
+    유니코드가 아닌 가상 키(백스페이스/엔터/방향키 등) 이벤트는 wVk만 채우고 wScan을
+    0으로 둬도 대부분 동작하지만, 스캔 코드를 실제 값으로 채워주면 스캔 코드를 직접
+    읽는 일부 앱/게임/웹 입력 프레임워크와의 호환성이 더 좋아진다."""
+    if vk not in _scan_code_cache:
+        _scan_code_cache[vk] = user32.MapVirtualKeyW(vk, _MAPVK_VK_TO_VSC)
+    return _scan_code_cache[vk]
+
+
+def _vk_pair(vk):
+    scan = _scan_code_for(vk)
+    down = _Input(_INPUT_KEYBOARD, _InputUnion(ki=_KeyBdInput(vk, scan, 0, 0, _SELF_EVENT_MARKER)))
+    up = _Input(_INPUT_KEYBOARD, _InputUnion(ki=_KeyBdInput(vk, scan, _KEYEVENTF_KEYUP, 0, _SELF_EVENT_MARKER)))
+    return [down, up]
+
+
+def _shift_combo_pair(vk):
+    """Shift를 누른 채로 vk를 누르고 뗀 뒤 Shift도 뗀다 (예: Shift+Enter).
+
+    채팅/문서 앱 대부분(카카오톡, 슬랙, 팀즈, Notion 등)은 '그냥 Enter=전송/제출,
+    Shift+Enter=줄바꿈' 관례를 따른다. 일반 멀티라인 텍스트 상자는 Shift 여부와
+    무관하게 Enter를 줄바꿈으로 처리하므로, Shift+Enter로 보내면 두 경우 모두
+    안전하게 줄바꿈이 들어가면서 '전송/제출'처럼 해석될 위험은 크게 줄어든다.
+    """
+    pairs = []
+    pairs.extend(_vk_pair(_VK_SHIFT)[:1])  # shift down
+    pairs.extend(_vk_pair(vk))              # vk down, up
+    pairs.extend(_vk_pair(_VK_SHIFT)[1:])   # shift up
+    return pairs
+
+
+def _unicode_pair(code_unit):
+    down = _Input(_INPUT_KEYBOARD,
+                  _InputUnion(ki=_KeyBdInput(0, code_unit, _KEYEVENTF_UNICODE, 0, _SELF_EVENT_MARKER)))
+    up = _Input(_INPUT_KEYBOARD, _InputUnion(
+        ki=_KeyBdInput(0, code_unit, _KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP, 0, _SELF_EVENT_MARKER)))
+    return [down, up]
+
+
+def _text_to_pairs(text):
+    """텍스트를 SendInput 이벤트로 변환한다.
+
+    - 줄바꿈(\\n)은 Shift+Enter로 보낸다. 순수 유니코드 문자(WM_CHAR)로 보내봤더니
+      실제 앱에서 줄바꿈으로 렌더링되지 않는 경우가 있었다(입력창이 WM_CHAR의 개행
+      코드를 무시). 진짜 VK_RETURN을 보내되 Shift를 함께 눌러, 카카오톡/슬랙/팀즈/
+      Notion 등 대부분의 채팅·문서 앱의 "Enter=전송, Shift+Enter=줄바꿈" 관례를 타고
+      안전하게 줄바꿈만 들어가게 한다. 일반 멀티라인 텍스트 상자는 Shift 여부와
+      무관하게 Enter를 줄바꿈으로 처리하므로 이 경우도 문제없다.
+    - 탭은 여전히 유니코드 문자로 보낸다(Shift+Tab은 "이전 컨트롤로 포커스 이동"이라는
+      반대 의미로 널리 쓰여 더 위험하다).
+    - 그 외 문자는 UTF-16 코드유닛 단위의 유니코드 키 이벤트로 보낸다.
+    """
+    pairs = []
+    for ch in text:
+        if ch == "\n":
+            pairs.extend(_shift_combo_pair(_VK_RETURN))
+        else:
+            units = ch.encode("utf-16-le")
+            for i in range(0, len(units), 2):
+                code_unit = units[i] | (units[i + 1] << 8)
+                pairs.extend(_unicode_pair(code_unit))
+    return pairs
+
+
+def any_modifier_physically_down():
+    """Shift/Ctrl/Alt/Win 중 하나라도 물리적으로 눌려 있는지 확인한다.
+
+    확장 도중 SendInput으로 보내는 백스페이스/커서이동이 사용자가 실제로 누르고 있는
+    수정키와 결합되면(Shift+Backspace, Shift+Left 로 선택 등) 의도치 않은 동작이 될 수
+    있다. 과거에는 강제로 keyup을 주입해 이를 막으려 했지만, 그러면 물리적으로는 계속
+    눌려 있는데 논리적으로는 뗀 것처럼 되어 이후 입력이 잘못 처리되는 부작용이 있었다.
+
+    약어 자체가 Shift가 필요한 문자로 끝나는 경우(예: '.>>'의 '>'), 매칭되는 바로 그
+    순간에는 물리적으로 Shift가 눌려 있는 게 사실상 당연하다. 이 경우 확장을 무기한
+    미루면(수정키를 뗄 때까지) 그 사이 사용자가 다른 키를 계속 치거나 클릭을 하면
+    엉뚱한 시점/위치에서 확장이 실행되거나 아예 실행되지 않는 문제가 생긴다. 그래서
+    `_wait_for_modifiers_released()` 로 아주 짧게만 대기한다.
+    """
+    return any(user32.GetAsyncKeyState(vk) & 0x8000 for vk in
+               (_VK_SHIFT, _VK_CONTROL, _VK_MENU, _VK_LWIN, _VK_RWIN))
+
+
+_STAGE_GAP = 0.015  # 단계 사이 지연(초). 사람 눈에는 안 보이지만, 처리가 느린(웹 기반
+                     # 입력창 등) 대상이 앞 단계를 반영할 시간을 벌어준다.
+
+
+def build_expansion_stages(backspace_count, text, cursor_back_count):
+    """확장에 필요한 입력을 [백스페이스] → [텍스트] → [커서이동] 세 단계로 나눠 만든다.
+
+    예전에는 이 세 가지를 전부 하나의 SendInput 배열로 묶어 한 번에 보냈다. 처리
+    속도가 느린 대상(예: 자바스크립트 기반 채팅/입력창)에서는 그렇게 한꺼번에 보내면
+    백스페이스로 인한 삭제가 반영되기도 전에 새 텍스트가 밀려 들어와, 약어가 지워지지
+    않고 그대로 남는 문제가 있었다. 단계를 나누고 사이에 짧은 지연을 두면 각 단계가
+    반영될 시간을 벌 수 있다.
+    """
+    backspace_inputs = []
+    for _ in range(backspace_count):
+        backspace_inputs.extend(_vk_pair(_VK_BACK))
+    text_inputs = _text_to_pairs(text)
+    cursor_inputs = []
+    for _ in range(cursor_back_count):
+        cursor_inputs.extend(_vk_pair(_VK_LEFT))
+    return [s for s in (backspace_inputs, text_inputs, cursor_inputs) if s]
+
+
+def send_input_batch(inputs):
+    """하나의 SendInput 호출로 배치를 전송. 반환값(성공적으로 삽입된 개수)을 그대로 돌려준다."""
+    if not inputs:
+        return 0
+    arr = (_Input * len(inputs))(*inputs)
+    return user32.SendInput(len(inputs), arr, ctypes.sizeof(_Input))
+
+
+def is_native_ime_composing(hwnd):
+    """대상 창(hwnd)에 지금 실제로 미확정 IME 조합 문자열이 있는지 확인.
+
+    반드시 대상 창이 속한 스레드의 키보드 레이아웃을 조회해야 한다 — 우리 자신(후크)
+    스레드의 레이아웃을 조회하면 항상 우리 프로세스의 레이아웃(보통 영어)만 보게 되어
+    대상이 실제로 한글 IME여도 놓치게 된다.
+
+    중요: `ImmGetConversionStatus`의 IME_CMODE_NATIVE 비트는 "IME가 한글 입력
+    모드로 켜져 있는지"를 뜻할 뿐, "지금 조합 중인 글자가 있는지"와는 다르다. 한/영
+    전환을 한글로 켜두기만 하고 아직 아무것도 조합하지 않은 상태에서도 저 비트는
+    True이므로, 그것만으로 판단하면 실제로는 안전한 순간에도 확장을 막아버린다.
+    확장이 위험해지는 진짜 조건은 "지금 화면에 아직 확정되지 않은 조합 문자열이
+    떠 있는가"이므로, `ImmGetCompositionStringW(GCS_COMPSTR)`로 그 문자열의
+    길이를 직접 확인한다(0이면 조합 중인 문자열 없음).
+
+    한글 Windows에서는 시스템 기본 입력 레이아웃 자체가 IME(한글)라서 `ImmIsIME(hkl)`는
+    영어로 타이핑 중이어도 대부분 True가 나온다. 그리고 Windows 8 이후 대부분의 앱
+    (터미널, 크롬/엣지, 워드, 최신 UWP 앱 등)은 TSF를 쓰고 레거시 IMM32 컨텍스트를
+    아예 만들지 않으므로 `ImmGetContext`가 거의 항상 NULL을 반환한다 — 이는 "조합
+    중인지 알 수 없는 위험한 상태"가 아니라 그냥 "이 API로는 확인이 안 되는 정상적인
+    흔한 상황"이다. 여기서 안전을 위해 무조건 차단(fail-closed)하면 한글 Windows에서
+    사실상 모든 확장이 막혀버린다(실사용 환경에서 확인된 문제). 그래서 컨텍스트를
+    아예 못 구한 경우는 "판단 불가 → 막지 않음"으로 처리하고, 실제로 컨텍스트는
+    얻었는데 조회 자체가 실패한 경우(진짜 이례적인 API 오류)만 안전하게 조합 중으로
+    간주한다. 이 검사가 못 잡는 경우는 여전히 있을 수 있으므로(특히 TSF 전용 앱의
+    조합 상태), 약어를 기호로 시작하는 습관(README 참고)이 1차 안전장치다.
+    """
+    try:
+        pid = ctypes.c_ulong()
+        target_thread_id = user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not target_thread_id:
+            return True  # 대상 스레드를 알 수 없음(API 오류) → 안전을 위해 조합 중으로 간주
+        hkl = user32.GetKeyboardLayout(target_thread_id)
+        if not hkl:
+            return True  # 레이아웃을 못 구함(API 오류) → 안전을 위해 조합 중으로 간주
+        if not imm32.ImmIsIME(hkl):
+            return False
+        himc = imm32.ImmGetContext(hwnd)
+        if not himc:
+            # 흔한 경우(TSF 기반 최신 앱): 이 API로는 조합 상태를 확인할 수 없을 뿐,
+            # 위험 신호가 아니다. 여기서 막으면 한글 Windows에서 기능이 통째로
+            # 죽으므로 차단하지 않는다.
+            return False
+        try:
+            result = imm32.ImmGetCompositionStringW(himc, _GCS_COMPSTR, None, 0)
+            if result < 0:
+                return True  # 컨텍스트는 있는데 조회 자체가 실패 → 안전을 위해 조합 중으로 간주
+            return result > 0  # 조합 문자열 길이(바이트) > 0 → 실제로 조합 중
+        finally:
+            imm32.ImmReleaseContext(hwnd, himc)
+    except OSError:
+        return True  # API 호출 자체가 실패 → 안전을 위해 조합 중으로 간주
+
+
+def get_target_context():
+    """현재 입력이 향하는 대상의 지문(foreground 창 + 포커스 컨트롤).
+
+    이 값이 확장 준비 시작 시점과 달라졌다면 사용자가 다른 곳을 클릭했거나 포커스가
+    옮겨간 것이므로 확장을 취소해야 한다 (같은 최상위 창 안에서의 포커스 이동도 감지).
+    """
+    hwnd = user32.GetForegroundWindow()
+    info = _GUIThreadInfo()
+    info.cbSize = ctypes.sizeof(_GUIThreadInfo)
+    focused = None
+    if user32.GetGUIThreadInfo(0, ctypes.byref(info)):
+        focused = info.hwndFocus or info.hwndCaret
+    return (hwnd, focused)
+
+
+# ---------------------------------------------------------------------------
+# 자체 이벤트(SendInput) vs 실제 물리 입력 구분용 보조 저수준 후크
+# ---------------------------------------------------------------------------
+# `keyboard` 라이브러리는 등록한 콜백을 전용 처리 스레드 하나가 큐를 비우며 순서대로
+# 호출한다. 그 콜백(우리 _on_event) 안에서 확장 전송을 위해 sleep 하면, 그 사이에
+# 실제로 눌린 키는 큐에 쌓이기만 할 뿐 처리되지 못해 "지금 물리 입력이 있었다"는
+# 사실을 실시간으로 알 수 없다. (그래서 실제 SendInput 전송은 별도 스레드에서 한다.)
+# 또한 `keyboard` 라이브러리는 원시 이벤트의 dwExtraInfo를 우리 콜백에 넘겨주지
+# 않으므로, "지금 이 키 이벤트가 우리 자신이 SendInput으로 보낸 것인지"를 그
+# 콜백만으로는 구분할 수 없다. (이전에는 "앞으로 우리가 보낼 것으로 예상되는 이벤트
+# 개수"를 세는 방식으로 대신했지만, 여러 단계 몫의 예산을 한꺼번에 미리 잡아두면
+# 그 사이에 도착한 실제 물리 입력이 미래 단계 몫의 예산을 조용히 먹어버려 감지를
+# 놓치는 결함이 있었다.)
+#
+# 이 마커와 다른 값(보통 0)을 가진 키 이벤트는 확실히 우리가 보낸 게 아닌 실제
+# 물리 입력이다. (마커 자체의 정의는 위쪽 `_SELF_EVENT_MARKER`에 있다.)
+
+_WH_KEYBOARD_LL = 13
+_HC_ACTION = 0
+_WM_KEYDOWN = 0x0100
+_WM_SYSKEYDOWN = 0x0104
+_WM_QUIT = 0x0012
+
+_LRESULT = ctypes.c_ssize_t  # LRESULT는 포인터 크기 — x64에서 c_int로 받으면 잘린다.
+
+
+class _KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("vkCode", ctypes.c_ulong),
+        ("scanCode", ctypes.c_ulong),
+        ("flags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", _ULONG_PTR),
+    ]
+
+
+# 실제 네이티브 콜백 시그니처는 LRESULT CALLBACK(int nCode, WPARAM wParam, LPARAM lParam).
+# lParam은 여기서 정수(LPARAM)로 받아 콜백 안에서 KBDLLHOOKSTRUCT*로 cast한다 —
+# 인자 타입에 곧바로 POINTER(...)를 선언하면 인자 개수/타입이 실제 ABI와 어긋난다.
+_LowLevelKeyboardProc = ctypes.WINFUNCTYPE(
+    _LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+
+_kernel32 = ctypes.windll.kernel32
+_kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+_kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+user32.SetWindowsHookExW.argtypes = [ctypes.c_int, _LowLevelKeyboardProc, wintypes.HINSTANCE, wintypes.DWORD]
+user32.SetWindowsHookExW.restype = wintypes.HHOOK
+user32.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+user32.CallNextHookEx.restype = _LRESULT
+user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
+user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, ctypes.c_uint, ctypes.c_uint]
+user32.GetMessageW.restype = wintypes.BOOL
+user32.PostThreadMessageW.argtypes = [wintypes.DWORD, ctypes.c_uint, wintypes.WPARAM, wintypes.LPARAM]
+user32.PostThreadMessageW.restype = wintypes.BOOL
+
+
+class SelfEventMonitor:
+    """실제 물리 키다운 이벤트가 발생할 때마다 콜백을 호출하는 전용 저수준 후크.
+
+    우리 자신의 SendInput 이벤트(dwExtraInfo == _SELF_EVENT_MARKER)는 무시하고,
+    그 외의 모든 키다운만 물리 입력으로 보고 콜백을 부른다. 이 후크는 자기만의
+    스레드에서 Windows 메시지 펌프를 돌며 살아있어야 하므로 전용 스레드를 쓴다.
+
+    이 후크가 죽으면(설치 실패 또는 스레드 종료) 확장 도중의 물리 입력 감지가
+    통째로 사라져 v1.0.8의 텍스트 손상 경쟁을 재현할 수 있다. 그래서 start()는
+    설치 성공 여부를 bool로 반드시 알려주고, is_healthy()로 언제든 재확인할 수
+    있게 한다 — 호출자는 실패/불건전 상태를 fail-closed로 처리해야 한다.
+    """
+
+    def __init__(self, on_physical_keydown):
+        self._on_physical_keydown = on_physical_keydown
+        self._thread = None
+        self._thread_id = None
+        self._proc = None  # GC로 콜백이 회수되지 않도록 참조를 계속 들고 있어야 함
+        self._hook_handle = None
+        self._ready = threading.Event()
+
+    def start(self, timeout=2.0):
+        if self._thread is not None:
+            return self.is_healthy()
+        self._ready.clear()
+        self._hook_handle = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        if not self._ready.wait(timeout=timeout):
+            # 설치 시도 자체가 타임아웃 안에 끝나지 않음 — 성공을 보장할 수 없으므로
+            # 실패로 취급한다. 스레드는 이후에도 계속 시도할 수 있으니 굳이 죽이지
+            # 않고, 호출자(Engine)가 fail-closed로 처리하도록 False만 반환한다.
+            return False
+        return self.is_healthy()
+
+    def is_healthy(self):
+        """설치가 성공했고 감시 스레드가 지금도 살아있는지 확인."""
+        return (self._thread is not None
+                and self._thread.is_alive()
+                and bool(self._hook_handle))
+
+    def stop(self):
+        if self._thread is None:
+            return
+        if self._thread_id:
+            user32.PostThreadMessageW(self._thread_id, _WM_QUIT, 0, 0)
+        self._thread.join(timeout=1.0)
+        self._thread = None
+        self._thread_id = None
+        self._hook_handle = None
+
+    def _run(self):
+        def hook_proc(nCode, wParam, lParam):
+            if nCode == _HC_ACTION and wParam in (_WM_KEYDOWN, _WM_SYSKEYDOWN):
+                info = ctypes.cast(lParam, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
+                if info.dwExtraInfo != _SELF_EVENT_MARKER:
+                    try:
+                        self._on_physical_keydown()
+                    except Exception:
+                        traceback.print_exc()
+            return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
+
+        self._proc = _LowLevelKeyboardProc(hook_proc)
+        self._thread_id = _kernel32.GetCurrentThreadId()
+        module_handle = _kernel32.GetModuleHandleW(None)
+        ctypes.set_last_error(0)
+        hook_handle = user32.SetWindowsHookExW(_WH_KEYBOARD_LL, self._proc, module_handle, 0)
+        self._hook_handle = hook_handle
+        if not hook_handle:
+            print(f"[engine] 보조 키보드 후크 설치 실패(GetLastError={ctypes.get_last_error()})")
+            self._ready.set()
+            return
+        self._ready.set()
+        try:
+            msg = wintypes.MSG()
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                pass
+        finally:
+            user32.UnhookWindowsHookEx(hook_handle)
+            self._hook_handle = None
+
+
+class Engine:
+    def __init__(self, store, on_expand=None):
+        self.store = store
+        self.on_expand = on_expand  # 확장 발생 시 콜백(통계/알림용), 선택
+        self.buffer = ""
+        self._expanding = False      # 자기 자신이 만든 이벤트 무시용 플래그
+        self._shift = False
+        self._ctrl = False
+        self._alt = False
+        self._hooked = False
+        self._lock = threading.RLock()
+        self._last_context = (None, None)  # (foreground_hwnd, focused_hwnd)
+        self._generation = 0                # 클릭/포커스변경/물리입력감지/중지 시마다 증가
+        self._physical_monitor = SelfEventMonitor(self._on_physical_keydown)
+
+    # ---------- 후크 등록/해제 ----------
+    def start(self):
+        """모든 후크를 하나의 트랜잭션으로 설치한다.
+
+        보조 물리입력 감시 후크(SelfEventMonitor) 없이는 확장 도중 실제 타이핑을
+        감지할 방법이 없어 v1.0.8의 텍스트 손상 경쟁이 재현될 수 있으므로, 이
+        후크의 설치를 필수 조건으로 취급한다. 중간에 어느 하나라도 실패하면 그
+        전에 이미 설치된 후크를 역순으로 되돌리고 self._hooked를 True로 두지
+        않는다 — 그래야 재시도 시 중복 후크가 남지 않는다.
+
+        반환값: 전부 성공하면 True, 하나라도 실패해 롤백했으면 False.
+        """
+        if self._hooked:
+            return True
+        installed = []
+        try:
+            if not self._physical_monitor.start():
+                raise RuntimeError("보조 물리입력 감시 후크를 설치하지 못했습니다.")
+            installed.append("physical_monitor")
+
+            keyboard.hook(self._on_event)
+            installed.append("keyboard")
+
+            mouse.hook(self._on_mouse_event)
+            installed.append("mouse")
+
+            self._hooked = True
+            return True
+        except Exception as exc:
+            self._rollback_hooks(installed)
+            self._hooked = False
+            traceback.print_exc()
+            user32.MessageBoxW(
+                0,
+                "키보드/마우스 후크를 설치하지 못해 텍스트 대치 기능을 시작할 수 "
+                f"없습니다.\n({exc})\n\n"
+                "다른 보안 소프트웨어가 저수준 입력 후크를 차단하고 있는지 확인해 "
+                "주세요.",
+                "Text Expander", 0x10)  # MB_ICONERROR
+            return False
+
+    def _rollback_hooks(self, installed):
+        """부분적으로 설치된 후크들을 설치 역순으로 제거한다."""
+        for name in reversed(installed):
+            try:
+                if name == "mouse":
+                    mouse.unhook(self._on_mouse_event)
+                elif name == "keyboard":
+                    keyboard.unhook(self._on_event)
+                elif name == "physical_monitor":
+                    self._physical_monitor.stop()
+            except Exception:
+                traceback.print_exc()
+
+    def stop(self):
+        if self._hooked:
+            keyboard.unhook(self._on_event)
+            mouse.unhook(self._on_mouse_event)
+            self._physical_monitor.stop()
+            self._hooked = False
+        with self._lock:
+            self._generation += 1
+            self._shift = self._ctrl = self._alt = False
+            self.buffer = ""
+
+    # ---------- 마우스 이벤트 처리 ----------
+    def _on_mouse_event(self, event):
+        """마우스 버튼을 누르면(같은 창 안에서 다른 위치를 클릭한 경우 포함) 버퍼를 리셋.
+
+        진행 중인 확장이 있다면 generation을 올려 취소 대상으로 표시한다.
+        """
+        if isinstance(event, mouse.ButtonEvent) and event.event_type == mouse.DOWN:
+            with self._lock:
+                self.buffer = ""
+                self._generation += 1
+
+    def _on_physical_keydown(self):
+        """보조 저수준 후크(SelfEventMonitor)가 실제 물리 키다운을 감지할 때마다 호출.
+
+        확장이 진행 중일 때만 의미가 있다 — 전송 스레드가 다음 단계를 보내기 전에
+        generation을 확인해 남은 단계를 취소하도록 한다. 확장 중이 아닐 때는 아무
+        일도 하지 않는다(일반 타이핑마다 락을 잡지 않기 위해 먼저 가볍게 확인한다).
+        """
+        if not self._expanding:
+            return
+        with self._lock:
+            if self._expanding:
+                self._generation += 1
+
+    # ---------- 키보드 이벤트 처리 ----------
+    def _on_event(self, event):
+        name = event.name
+        if name is None:
+            return
+
+        # 수정키 상태는 _expanding/enabled 여부와 무관하게 항상 추적한다.
+        # (확장 도중 눌린 Shift-up을 놓치면 이후 입력이 계속 대문자로 처리되는 등
+        #  수정키 상태가 영구히 꼬이는 문제가 생긴다.)
+        if name in _SHIFT_NAMES:
+            self._shift = (event.event_type == "down")
+            return
+        if name in _CTRL_NAMES:
+            self._ctrl = (event.event_type == "down")
+            return
+        if name in _ALT_NAMES:
+            self._alt = (event.event_type == "down")
+            return
+
+        if self._expanding:
+            return
+
+        if not self.store.settings.get("enabled", True):
+            return
+
+        if event.event_type != "down":
+            return
+
+        # 포커스 컨텍스트(최상위 창 + 포커스된 컨트롤)가 바뀌었으면 버퍼 리셋.
+        # 같은 최상위 창 안에서 F6 등으로 다른 컨트롤(예: 브라우저 주소창)로 옮겨가는
+        # 경우까지 감지한다.
+        context = get_target_context()
+        with self._lock:
+            if context != self._last_context:
+                self.buffer = ""
+                self._generation += 1
+            self._last_context = context
+
+        # Ctrl/Alt 조합은 단축키 → 버퍼 리셋
+        if self._ctrl or self._alt:
+            with self._lock:
+                self.buffer = ""
+            return
+
+        if name == "backspace":
+            with self._lock:
+                self.buffer = self.buffer[:-1]
+            return
+
+        if name == "space":
+            self._feed(" ")
+            return
+
+        if len(name) == 1:
+            ch = name
+            if self._shift:
+                ch = SHIFT_MAP.get(ch, ch.upper())
+            self._feed(ch)
+            return
+
+        # 위에서 처리되지 않은 모든 키(F1~F24, Windows 키, 메뉴 키, CapsLock, 방향키,
+        # Enter, Tab, 브라우저/미디어 키, 알 수 없는 이벤트 이름 등)는 안전하게 버퍼를
+        # 리셋한다. 화이트리스트 방식(특정 키만 리셋) 대신 화이트리스트의 반대(인식
+        # 못하면 리셋)를 적용해, 새로 추가되는 키/입력 장치에도 안전하게 대응한다.
+        # Enter/Tab은 delimiter 모드 트리거로도 쓰지 않는다 — 우리 후크가 반응하기 전에
+        # 그 키의 원래 동작(폼 제출/메시지 전송/포커스 이동)이 대상 앱에서 이미 일어났을
+        # 수 있고, 그런 동작은 백스페이스로 되돌릴 수 없기 때문이다.
+        with self._lock:
+            self.buffer = ""
+
+    def _feed(self, ch):
+        """버퍼에 문자 추가 후 매칭 시도. 버퍼 길이는 등록된 약어 중 가장 긴 것에 맞춰 조정."""
+        mapping = self.store.get_map()
+        max_abbr_len = max((len(a) for a in mapping), default=0)
+        cap = max(MIN_BUFFER, max_abbr_len + 1)
+        with self._lock:
+            self.buffer += ch
+            if len(self.buffer) > cap:
+                self.buffer = self.buffer[-cap:]
+
+        mode = self.store.settings.get("trigger_mode", "instant")
+        if mode == "delimiter":
+            if ch in DELIMITERS:
+                self._try_expand(mapping, delimiter=ch)
+        else:  # instant
+            self._try_expand(mapping, delimiter=None)
+
+    def _try_expand(self, mapping, delimiter):
+        """버퍼 끝에서 일치하는 약어를 찾아 확장."""
+        if not mapping:
+            return
+
+        match_case = self.store.settings.get("match_case", True)
+        with self._lock:
+            buf = self.buffer
+        # delimiter 모드: 구분자를 제외한 부분에서 매칭
+        if delimiter is not None and buf.endswith(delimiter):
+            buf = buf[:-1]
+
+        if match_case:
+            best = self._longest_suffix_match(buf, mapping.keys())
+        else:
+            # 대소문자 무시 모드: 정확한 대소문자 일치를 최우선으로 하고,
+            # 그런 일치가 없을 때만 casefold(대소문자 폴드) 일치로 대체한다.
+            exact = self._longest_suffix_match(buf, mapping.keys())
+            if exact is not None:
+                best = exact
+            else:
+                cmp_buf = buf.casefold()
+                folded_keys = {a.casefold(): a for a in mapping}
+                best_folded = self._longest_suffix_match(cmp_buf, folded_keys.keys())
+                best = folded_keys.get(best_folded) if best_folded is not None else None
+
+        if best is None:
+            return
+        self._expand(best, mapping[best], delimiter)
+
+    @staticmethod
+    def _wait_for_modifiers_released(timeout=0.12, interval=0.005):
+        """Shift/Ctrl/Alt/Win이 물리적으로 눌려 있으면 아주 짧게(기본 120ms) 기다린다.
+
+        약어 자체가 Shift가 필요한 문자로 끝나는 경우(예: '.>>'의 '>'), 매칭되는 바로
+        그 순간에는 Shift가 눌려 있는 게 당연하다 — 보통 수십 ms 안에 자연스럽게
+        떼어진다. 여기서 짧게 기다렸다가 진행하면 뒤따르는 백스페이스/커서이동이
+        Shift+Backspace, Shift+Left(선택) 등으로 해석되는 사고를 막으면서도, 시간이
+        걸리는 건 이 짧은 대기뿐이라 "나중에 엉뚱한 시점/위치에서 실행"되는 문제가
+        생기지 않는다. 시간 안에 안 풀리면 이번 확장은 포기한다(False) — 무기한
+        기다리지 않는다.
+        """
+        deadline = time.monotonic() + timeout
+        while any_modifier_physically_down():
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(interval)
+        return True
+
+    @staticmethod
+    def _longest_suffix_match(buf, candidates):
+        """buf가 끝나는 후보 중 가장 긴 것을 반환 (짧은 약어의 오작동 방지)."""
+        best = None
+        for cand in candidates:
+            if buf.endswith(cand):
+                if best is None or len(cand) > len(best):
+                    best = cand
+        return best
+
+    def _expand(self, abbr, text, delimiter):
+        """확장을 준비하고, 실제 단계별 SendInput 전송은 별도 스레드에 맡긴다.
+
+        `keyboard` 라이브러리는 등록한 콜백(`_on_event`)을 전용 처리 스레드 하나에서
+        큐를 비우며 순서대로 호출한다. 만약 여기서 `time.sleep()`으로 그 스레드
+        자체를 멈추면, 그 사이에 실제로 눌린 키는 큐에 쌓이기만 할 뿐 우리 콜백이
+        불리지 않아 "지금 막 사용자가 실제로 타이핑했다"는 사실을 실시간으로 알
+        방법이 없다 — 단계 사이에 물리 입력이 끼어들어도 감지할 수 없다는 뜻이다.
+        그래서 실제 전송(백스페이스 → 텍스트 → 커서이동, 각 단계 사이 지연 포함)은
+        `_send_stages_and_finish()`가 별도 스레드에서 수행하고, 이 메서드는 준비만
+        마치고 곧바로 반환해 처리 스레드가 이후 실제 키 이벤트를 계속 정상적으로
+        처리할 수 있게 한다. 실제 물리 입력 감지는 `SelfEventMonitor`(dwExtraInfo로
+        우리 자신의 SendInput 이벤트를 구분하는 전용 후크)가 담당하며, 물리 입력이
+        확인되면 즉시 generation을 올려 전송 스레드가 다음 단계를 보내기 전에 그
+        변화를 보고 남은 단계를 취소할 수 있다.
+        """
+        with self._lock:
+            if self._expanding:
+                return
+            self._expanding = True
+            gen_at_start = self._generation
+
+        if not self._physical_monitor.is_healthy():
+            # 보조 물리입력 감시 후크가 죽었거나 설치되지 않았다 — 확장 도중 실제
+            # 타이핑을 감지할 방법이 없으므로, 이번 확장을 강행하면 v1.0.8의 텍스트
+            # 손상 경쟁이 재현될 수 있다. 안전을 위해 아무것도 보내지 않고 즉시
+            # fail-closed 처리한다.
+            self._finish_expand()
+            print("[engine] 보조 물리입력 감시 후크가 비정상 상태라 확장을 중단했습니다.")
+            self._disable_expansion_with_warning(
+                "물리 입력 감시 기능에 문제가 생겨 대치 기능을 자동으로 껐습니다.\n\n"
+                "다른 보안 소프트웨어가 저수준 입력 후크를 차단했을 수 있습니다. "
+                "프로그램을 재시작한 뒤 문제가 계속되면 관리자에게 문의해 주세요.")
+            return
+
+        try:
+            if not self._wait_for_modifiers_released():
+                # 수정키를 계속 누르고 있어 안전하게 이번 확장을 포기한다.
+                self._finish_expand()
+                return
+
+            start_context = get_target_context()
+            hwnd = start_context[0]
+            if is_native_ime_composing(hwnd):
+                # 한글 등 네이티브 IME 조합 중 — 물리 키 개수와 화면 글자 수가 다를 수
+                # 있어 백스페이스 개수를 신뢰할 수 없다. 아무것도 지우거나 입력하지
+                # 않고 안전하게 취소한다.
+                self._finish_expand()
+                return
+
+            expanded, cursor_back = self._render(text)
+
+            # 삭제할 글자 수 = 약어 길이 (+ delimiter 모드면 구분자 1글자)
+            backspaces = len(abbr)
+            if delimiter is not None:
+                backspaces += 1
+                # 구분자는 확장 뒤에 다시 넣어준다 (사용자가 친 공백 유지)
+                expanded_tail = delimiter
+            else:
+                expanded_tail = ""
+
+            back = cursor_back + len(expanded_tail)
+            stages = build_expansion_stages(backspaces, expanded + expanded_tail, back)
+
+            # 배치를 만드는 동안(렌더링 등) 시간이 걸릴 수 있으므로, 전송 바로 직전에
+            # generation과 전체 대상 컨텍스트를 다시 한번 확인한다.
+            with self._lock:
+                if self._generation != gen_at_start:
+                    self._finish_expand()
+                    return
+                if get_target_context() != start_context:
+                    self._generation += 1
+                    self._finish_expand()
+                    return
+
+            threading.Thread(
+                target=self._send_stages_and_finish,
+                args=(stages, gen_at_start, start_context, abbr),
+                daemon=True,
+            ).start()
+        except Exception:
+            traceback.print_exc()
+            self._finish_expand()
+
+    def _finish_expand(self):
+        """확장 시도가 끝났을 때(성공/취소/실패 모두) 상태를 정리한다.
+
+        수정키 추적 상태는 무조건 False로 되돌리지 않고 실제 물리 상태로 재동기화한다
+        — 확장 도중에도 사용자가 Shift/Ctrl/Alt를 계속 누르고 있을 수 있는데, 여기서
+        무조건 False로 해버리면 실제로는 눌려 있는데 우리는 안 눌려 있다고 착각해
+        바로 다음 키 조합(예: Ctrl+S)을 일반 문자로 잘못 처리할 수 있다.
+        """
+        with self._lock:
+            self.buffer = ""
+            self._expanding = False
+            self._shift = bool(user32.GetAsyncKeyState(_VK_SHIFT) & 0x8000)
+            self._ctrl = bool(user32.GetAsyncKeyState(_VK_CONTROL) & 0x8000)
+            self._alt = bool(user32.GetAsyncKeyState(_VK_MENU) & 0x8000)
+
+    def _disable_expansion_with_warning(self, message):
+        """추가 오작동을 막기 위해 대치 기능을 끄고 사용자에게 팝업으로 알린다."""
+        try:
+            self.store.set_setting("enabled", False)
+        except OSError:
+            pass
+        user32.MessageBoxW(0, message, "Text Expander", 0x30)  # MB_ICONWARNING
+
+    def _generation_changed(self, gen_at_start):
+        with self._lock:
+            return self._generation != gen_at_start
+
+    def _send_stages_and_finish(self, stages, gen_at_start, start_context, abbr):
+        """백그라운드 스레드에서 단계별로 전송한다.
+
+        각 단계를 보내기 직전마다 generation과 대상 컨텍스트(foreground 창 +
+        포커스 컨트롤)를 다시 확인해, 그 사이(직전 단계~이번 단계) 실제 물리
+        입력이나 포커스 변경이 감지됐다면 남은 단계를 보내지 않고 조용히 중단한다.
+        컨텍스트 확인과 SendInput 사이에도 물리 입력이 끼어들 수 있으므로(TOCTOU),
+        전송 바로 직전에 generation을 한 번 더 확인한다.
+
+        한 단계라도 요청한 이벤트 수보다 적게 전달되면(부분 전송) 그 즉시 멈추고
+        이후 단계는 절대 보내지 않는다 — 예를 들어 백스페이스 단계가 일부만
+        전달된 상태에서 텍스트/커서이동 단계를 계속 보내면, 약어가 다 지워지지
+        않은 채 그 뒤에 새 텍스트가 밀려 들어가 손상이 오히려 악화된다. 부분
+        전송은 "중단(interrupted)"과 다르게 취급한다 — 중단은 사용자의 정상적인
+        다음 행동이 원인이라 조용히 넘어가지만, 부분 전송은 SendInput 자체가
+        실패한 것이라 대치 기능을 꺼서 사용자가 직접 확인하게 해야 한다.
+        """
+        try:
+            for i, stage in enumerate(stages):
+                if self._generation_changed(gen_at_start):
+                    print("[engine] 확장 도중 실제 입력이 감지되어 남은 단계를 취소했습니다.")
+                    return
+
+                if get_target_context() != start_context:
+                    with self._lock:
+                        self._generation += 1
+                    print("[engine] 확장 도중 포커스 변경이 감지되어 남은 단계를 취소했습니다.")
+                    return
+
+                if self._generation_changed(gen_at_start):
+                    print("[engine] 확장 도중 실제 입력이 감지되어 남은 단계를 취소했습니다.")
+                    return
+
+                requested = len(stage)
+                ctypes.set_last_error(0)
+                sent = send_input_batch(stage)
+
+                if sent != requested:
+                    # 이미 화면에 부분적으로만 반영됐을 수 있어 되돌릴 수 없다.
+                    # 성공으로 취급하지 않고(on_expand 호출 안 함) 여기서 즉시
+                    # 반환해 남은 단계를 보내지 않는다.
+                    error_code = ctypes.get_last_error()
+                    print(f"[engine] SendInput 일부만 전달됨(단계 {i}): {sent}/{requested} "
+                          f"(GetLastError={error_code})")
+                    self._disable_expansion_with_warning(
+                        "일부 입력만 전달되어 대치 기능을 자동으로 껐습니다.\n"
+                        f"(단계 {i}: 요청 {requested}건 중 {sent}건 전달, 오류코드 {error_code})\n\n"
+                        "다른 프로그램이 더 높은(예: 관리자) 권한으로 실행 중이면 Windows "
+                        "UIPI 정책 때문에 입력이 차단될 수 있습니다 — 이 경우 오류코드가 "
+                        "원인을 정확히 알려주지 않을 수 있습니다.\n\n"
+                        "방금 입력하던 프로그램에서 텍스트가 예상과 다르게 보이는지 확인한 "
+                        "뒤, 설정 창에서 '대치 켜기'를 다시 체크해 주세요.")
+                    return
+
+                if i != len(stages) - 1:
+                    time.sleep(_STAGE_GAP)
+
+            if self.on_expand:
+                try:
+                    self.on_expand(abbr)
+                except Exception:
+                    pass
+        except Exception:
+            traceback.print_exc()
+        finally:
+            self._finish_expand()
+
+    def _render(self, text):
+        """동적 확장 플레이스홀더 처리.
+
+        지원: {date}, {date:포맷}, {time}, {time:포맷}, {clipboard}, {cursor}, {nl}
+        반환: (완성 텍스트, 커서를 왼쪽으로 몇 칸 옮길지)
+        """
+        now = datetime.datetime.now()
+        out = []
+        i = 0
+        n = len(text)
+        cursor_back = 0
+
+        while i < n:
+            if text[i] == "{":
+                end = text.find("}", i)
+                if end != -1:
+                    token = text[i + 1:end]
+                    key = token.split(":", 1)[0].strip().lower()
+                    fmt = token.split(":", 1)[1] if ":" in token else None
+
+                    if key == "date":
+                        out.append(now.strftime(fmt) if fmt else now.strftime("%Y-%m-%d"))
+                        i = end + 1
+                        continue
+                    if key == "time":
+                        out.append(now.strftime(fmt) if fmt else now.strftime("%H:%M"))
+                        i = end + 1
+                        continue
+                    if key == "clipboard":
+                        try:
+                            out.append(pyperclip.paste())
+                        except Exception:
+                            pass
+                        i = end + 1
+                        continue
+                    if key == "nl":
+                        out.append("\n")
+                        i = end + 1
+                        continue
+                    if key == "cursor":
+                        # 이 지점 이후 글자 수만큼 커서를 왼쪽으로 이동시켜야 함
+                        rest = text[end + 1:]
+                        # rest 안의 플레이스홀더도 대략 길이 계산 위해 단순 렌더
+                        cursor_back = len(self._render_plain(rest, now))
+                        i = end + 1
+                        continue
+                # 알 수 없는 토큰은 그대로
+                out.append(text[i])
+                i += 1
+            else:
+                out.append(text[i])
+                i += 1
+
+        return "".join(out), cursor_back
+
+    def _render_plain(self, text, now):
+        """{cursor} 뒤쪽 길이 계산용: cursor를 제외한 나머지 플레이스홀더만 렌더."""
+        result, _ = self._render(text.replace("{cursor}", ""))
+        return result
