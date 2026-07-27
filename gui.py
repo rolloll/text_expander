@@ -7,6 +7,7 @@ from tkinter import ttk, messagebox, filedialog, simpledialog
 import tkinter.font as tkfont
 
 from store import DuplicateAbbrError, CasefoldCollisionError
+import autostart
 
 try:
     from _version import __version__
@@ -16,6 +17,40 @@ except ImportError:
 MAX_ABBR_LEN = 60
 # 기호로 시작하지 않는 순수 영문/숫자 약어는 한글 IME 조합 중 오작동 가능성이 있음
 _UNSAFE_ABBR_RE = re.compile(r"^[A-Za-z0-9]+$")
+
+HELP_TEXT_KO = """Text Expander 사용법 (한국어)
+
+1. 약어 등록: [스니펫] 탭에서 '새 항목'을 누르고 약어와 확장 텍스트를 입력한 뒤
+   '저장'을 누르세요.
+2. 사용하기: 아무 프로그램에서나 등록한 약어를 입력하면 자동으로 지정한 텍스트로
+   바뀝니다. 예) ;sig 입력 → 메일 서명으로 자동 치환.
+3. 약어는 ;, / 같은 기호로 시작하는 것을 권장합니다. 한글 입력 중 오작동을 줄여줍니다.
+4. 창을 닫아도 프로그램은 종료되지 않고 트레이(시계 옆 ∧ 화살표)에서 계속 동작합니다.
+5. 다시 열려면 트레이의 파란 T 아이콘을 더블클릭하세요.
+6. 완전히 끄려면 [설정] 탭의 '프로그램 종료' 버튼을 누르세요.
+7. [설정] 탭에서 대치 켜기/끄기, 대소문자 구분, 트리거 방식, Windows 시작과 동시에
+   실행할지 여부를 관리할 수 있습니다.
+
+동적 확장: 확장 텍스트에 {date}, {time}, {clipboard}, {cursor}, {nl} 을 넣으면 실제로
+입력되는 순간의 값으로 자동 채워집니다."""
+
+HELP_TEXT_EN = """Text Expander — Quick Guide (English)
+
+1. Add an abbreviation: on the [Snippets] tab, click "New", fill in the abbreviation
+   and the text it should expand to, then click "Save".
+2. Using it: type a registered abbreviation in any program and it's instantly
+   replaced with the text you set. e.g. typing ";sig" auto-fills your email signature.
+3. Abbreviations starting with a symbol (";", "/") are recommended — they avoid
+   misfires while typing in other languages (e.g. Korean IME).
+4. Closing the window does not quit the app — it keeps running in the system tray
+   (next to the clock; click the "^" arrow if it's hidden).
+5. Double-click the blue "T" tray icon to reopen this window.
+6. To fully quit, use the "Quit" button on the [Settings] tab.
+7. The [Settings] tab lets you toggle expansion on/off, case sensitivity, the
+   trigger mode, and whether the app launches automatically when Windows starts.
+
+Dynamic placeholders: put {date}, {time}, {clipboard}, {cursor}, or {nl} inside your
+expansion text and they'll be filled in automatically at the moment of expansion."""
 
 
 def _resource(name):
@@ -60,36 +95,51 @@ class SettingsWindow:
         self.win = tk.Toplevel(self.root)
         title = f"Text Expander v{__version__}" if __version__ else "Text Expander"
         self.win.title(title)
-        self.win.geometry("780x580")
+        self.win.geometry("780x620")
         self.win.protocol("WM_DELETE_WINDOW", self._on_close)
         try:
             self.win.iconbitmap(_resource("appicon.ico"))
         except Exception:
             pass
 
-        # ---- 전역 설정 바 ----
-        top = ttk.Frame(self.win, padding=(10, 8))
-        top.pack(fill="x")
+        notebook = ttk.Notebook(self.win)
+        notebook.pack(fill="both", expand=True)
 
-        self.var_enabled = tk.BooleanVar(value=self.store.settings.get("enabled", True))
-        ttk.Checkbutton(top, text="대치 켜기", variable=self.var_enabled,
-                        command=lambda: self._set_setting("enabled", self.var_enabled.get())
-                        ).pack(side="left", padx=4)
-        self.var_case = tk.BooleanVar(value=self.store.settings.get("match_case", True))
-        ttk.Checkbutton(top, text="대소문자 구분", variable=self.var_case,
-                        command=self._toggle_match_case
-                        ).pack(side="left", padx=4)
-        ttk.Label(top, text="트리거:").pack(side="left", padx=(12, 2))
-        self.var_mode = tk.StringVar(value=self.store.settings.get("trigger_mode", "instant"))
-        mode = ttk.Combobox(top, textvariable=self.var_mode, width=10, state="readonly",
-                            values=["instant", "delimiter"])
-        mode.pack(side="left")
-        mode.bind("<<ComboboxSelected>>", lambda e: self._set_setting("trigger_mode", self.var_mode.get()))
-        # 완전 종료 버튼 (오른쪽)
-        ttk.Button(top, text="프로그램 종료", command=self._quit_app).pack(side="right")
+        snippets_tab = ttk.Frame(notebook)
+        settings_tab = ttk.Frame(notebook)
+        help_tab = ttk.Frame(notebook)
+        notebook.add(snippets_tab, text="스니펫")
+        notebook.add(settings_tab, text="설정")
+        notebook.add(help_tab, text="도움말")
 
+        self._build_snippets_tab(snippets_tab)
+        self._build_settings_tab(settings_tab)
+        self._build_help_tab(help_tab)
+
+        # 하단 안내 (탭과 무관하게 항상 보임)
+        status = ttk.Frame(self.win, padding=(10, 4))
+        status.pack(fill="x", side="bottom")
+        ttk.Label(status, foreground="#888",
+                  text="창을 닫으면 트레이(시계 옆 ∧)로 최소화되어 계속 동작합니다. "
+                       "완전히 끄려면 '설정' 탭의 '프로그램 종료'를 누르세요.").pack(side="left")
+
+        # 초기 언어 선택. self.cur_lang은 아직 None이므로(__init__) _on_lang_change가
+        # 이 변수 대신 self.cur_lang을 직접 먼저 채워버리면, 그 안의 "선택값이 이미
+        # 같으면 아무 것도 안 함" 가드가 걸려 목록 첫 갱신(_refresh)이 스킵되고 창을
+        # 열어도 스니펫 목록이 빈 채로 나온다. var_lang만 채우고 실제 반영은
+        # _on_lang_change에 맡긴다.
+        langs = self.store.languages()
+        self.cmb_lang["values"] = langs
+        if langs:
+            self.var_lang.set(langs[0])
+        self._on_lang_change(skip_dirty_check=True)
+
+        self.win.lift()
+        self.win.focus_force()
+
+    def _build_snippets_tab(self, parent):
         # ---- 언어 바 ----
-        langbar = ttk.Frame(self.win, padding=(10, 0))
+        langbar = ttk.Frame(parent, padding=(10, 8))
         langbar.pack(fill="x")
         ttk.Label(langbar, text="언어 그룹:").pack(side="left")
         self.var_lang = tk.StringVar()
@@ -106,7 +156,7 @@ class SettingsWindow:
         ttk.Button(langbar, text="내보내기", command=self._export).pack(side="left", padx=2)
 
         # ---- 본문: 좌 목록 / 우 편집 ----
-        body = ttk.Frame(self.win, padding=(10, 6))
+        body = ttk.Frame(parent, padding=(10, 6))
         body.pack(fill="both", expand=True)
 
         left = ttk.Frame(body)
@@ -150,29 +200,68 @@ class SettingsWindow:
         ttk.Button(btns, text="저장", command=self._save_snippet).pack(side="left", padx=4)
         ttk.Button(btns, text="삭제", command=self._delete).pack(side="left")
 
-        # 하단 안내
-        status = ttk.Frame(self.win, padding=(10, 4))
-        status.pack(fill="x", side="bottom")
-        ttk.Label(status, foreground="#888",
-                  text="창을 닫으면 트레이(시계 옆 ∧)로 최소화되어 계속 동작합니다. "
-                       "완전히 끄려면 '프로그램 종료'를 누르세요.").pack(side="left")
+    def _build_settings_tab(self, parent):
+        frame = ttk.Frame(parent, padding=(20, 20))
+        frame.pack(fill="both", expand=True)
 
-        # 초기 언어 선택
-        langs = self.store.languages()
-        self.cmb_lang["values"] = langs
-        if langs:
-            self.cur_lang = langs[0]
-            self.var_lang.set(self.cur_lang)
-        self._on_lang_change(skip_dirty_check=True)
+        ttk.Label(frame, text="일반", font=("", 10, "bold")).pack(anchor="w", pady=(0, 8))
 
-        self.win.lift()
-        self.win.focus_force()
+        self.var_enabled = tk.BooleanVar(value=self.store.settings.get("enabled", True))
+        ttk.Checkbutton(frame, text="대치 켜기", variable=self.var_enabled,
+                        command=lambda: self._set_setting("enabled", self.var_enabled.get())
+                        ).pack(anchor="w", pady=2)
+
+        self.var_case = tk.BooleanVar(value=self.store.settings.get("match_case", True))
+        ttk.Checkbutton(frame, text="대소문자 구분", variable=self.var_case,
+                        command=self._toggle_match_case).pack(anchor="w", pady=2)
+
+        trigger_row = ttk.Frame(frame)
+        trigger_row.pack(anchor="w", pady=2)
+        ttk.Label(trigger_row, text="트리거:").pack(side="left")
+        self.var_mode = tk.StringVar(value=self.store.settings.get("trigger_mode", "instant"))
+        mode = ttk.Combobox(trigger_row, textvariable=self.var_mode, width=10, state="readonly",
+                            values=["instant", "delimiter"])
+        mode.pack(side="left", padx=(6, 0))
+        mode.bind("<<ComboboxSelected>>", lambda e: self._set_setting("trigger_mode", self.var_mode.get()))
+
+        ttk.Separator(frame, orient="horizontal").pack(fill="x", pady=16)
+
+        ttk.Label(frame, text="시스템", font=("", 10, "bold")).pack(anchor="w", pady=(0, 8))
+        self.var_autostart = tk.BooleanVar(value=autostart.is_enabled())
+        ttk.Checkbutton(frame, text="Windows 시작과 동시에 실행", variable=self.var_autostart,
+                        command=self._toggle_autostart).pack(anchor="w", pady=2)
+
+        ttk.Separator(frame, orient="horizontal").pack(fill="x", pady=16)
+        ttk.Button(frame, text="프로그램 종료", command=self._quit_app).pack(anchor="w")
+
+    def _build_help_tab(self, parent):
+        frame = ttk.Frame(parent, padding=(16, 16))
+        frame.pack(fill="both", expand=True)
+
+        default_font = tkfont.nametofont("TkDefaultFont")
+        txt = tk.Text(frame, wrap="word", relief="flat", padx=6, pady=6,
+                      font=(default_font.actual("family"), default_font.actual("size")))
+        sb = ttk.Scrollbar(frame, orient="vertical", command=txt.yview)
+        txt.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        txt.pack(side="left", fill="both", expand=True)
+
+        txt.insert("end", HELP_TEXT_KO + "\n\n" + ("─" * 44) + "\n\n" + HELP_TEXT_EN)
+        txt.configure(state="disabled")  # 읽기 전용 안내문
+
+    def _toggle_autostart(self):
+        try:
+            autostart.set_enabled(self.var_autostart.get())
+        except OSError as e:
+            self.var_autostart.set(autostart.is_enabled())  # 실패 시 실제 상태로 되돌림
+            messagebox.showerror("설정 실패", f"시작 프로그램 등록에 실패했습니다:\n{e}", parent=self.win)
 
     def _sync_from_store(self):
-        """트레이 등 외부 변경 이후 창을 다시 보일 때 위젯 값을 store와 맞춘다."""
+        """트레이 등 외부 변경 이후 창을 다시 보일 때 위젯 값을 store/시스템 상태와 맞춘다."""
         self.var_enabled.set(self.store.settings.get("enabled", True))
         self.var_case.set(self.store.settings.get("match_case", True))
         self.var_mode.set(self.store.settings.get("trigger_mode", "instant"))
+        self.var_autostart.set(autostart.is_enabled())
         if self.cur_lang:
             self.var_active.set(self.cur_lang in self.store.active_languages())
 
