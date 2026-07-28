@@ -371,6 +371,8 @@ _WH_KEYBOARD_LL = 13
 _HC_ACTION = 0
 _WM_KEYDOWN = 0x0100
 _WM_SYSKEYDOWN = 0x0104
+_WM_KEYUP = 0x0101
+_WM_SYSKEYUP = 0x0105
 _WM_QUIT = 0x0012
 
 _LRESULT = ctypes.c_ssize_t  # LRESULT는 포인터 크기 — x64에서 c_int로 받으면 잘린다.
@@ -408,11 +410,17 @@ user32.PostThreadMessageW.restype = wintypes.BOOL
 
 
 class SelfEventMonitor:
-    """실제 물리 키다운 이벤트가 발생할 때마다 콜백을 호출하는 전용 저수준 후크.
+    """실제 물리 키 이벤트(다운/업)가 발생할 때마다 콜백을 호출하는 전용 저수준 후크.
 
     우리 자신의 SendInput 이벤트(dwExtraInfo == _SELF_EVENT_MARKER)는 무시하고,
-    그 외의 모든 키다운만 물리 입력으로 보고 콜백을 부른다. 이 후크는 자기만의
-    스레드에서 Windows 메시지 펌프를 돌며 살아있어야 하므로 전용 스레드를 쓴다.
+    그 외의 모든 키 이벤트만 물리 입력으로 보고 콜백(vkCode, is_down)을 부른다.
+    이 후크는 자기만의 스레드에서 Windows 메시지 펌프를 돌며 살아있어야 하므로
+    전용 스레드를 쓴다.
+
+    키 업(up) 이벤트까지 알려주는 이유: 호출자(Engine)가 "이 vk가 이미 눌려있던
+    키인지"를 직접 추적해야, 키를 오래 눌러서 생기는 OS 자동반복(auto-repeat)
+    키다운과 실제 새로 누른 키를 구분할 수 있다(자세한 이유는 Engine._on_physical_key
+    참고).
 
     이 후크가 죽으면(설치 실패 또는 스레드 종료) 확장 도중의 물리 입력 감지가
     통째로 사라져 v1.0.8의 텍스트 손상 경쟁을 재현할 수 있다. 그래서 start()는
@@ -420,8 +428,8 @@ class SelfEventMonitor:
     있게 한다 — 호출자는 실패/불건전 상태를 fail-closed로 처리해야 한다.
     """
 
-    def __init__(self, on_physical_keydown):
-        self._on_physical_keydown = on_physical_keydown
+    def __init__(self, on_physical_key):
+        self._on_physical_key = on_physical_key
         self._thread = None
         self._thread_id = None
         self._proc = None  # GC로 콜백이 회수되지 않도록 참조를 계속 들고 있어야 함
@@ -459,12 +467,15 @@ class SelfEventMonitor:
         self._hook_handle = None
 
     def _run(self):
+        _KEY_EVENTS = (_WM_KEYDOWN, _WM_SYSKEYDOWN, _WM_KEYUP, _WM_SYSKEYUP)
+        _DOWN_EVENTS = (_WM_KEYDOWN, _WM_SYSKEYDOWN)
+
         def hook_proc(nCode, wParam, lParam):
-            if nCode == _HC_ACTION and wParam in (_WM_KEYDOWN, _WM_SYSKEYDOWN):
+            if nCode == _HC_ACTION and wParam in _KEY_EVENTS:
                 info = ctypes.cast(lParam, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
                 if info.dwExtraInfo != _SELF_EVENT_MARKER:
                     try:
-                        self._on_physical_keydown()
+                        self._on_physical_key(info.vkCode, wParam in _DOWN_EVENTS)
                     except Exception:
                         traceback.print_exc()
             return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
@@ -502,7 +513,8 @@ class Engine:
         self._lock = threading.RLock()
         self._last_context = (None, None)  # (foreground_hwnd, focused_hwnd)
         self._generation = 0                # 클릭/포커스변경/물리입력감지/중지 시마다 증가
-        self._physical_monitor = SelfEventMonitor(self._on_physical_keydown)
+        self._physical_down_vks = set()     # 지금 실제로 눌려있는 물리 키(vkCode) 집합
+        self._physical_monitor = SelfEventMonitor(self._on_physical_key)
 
     # ---------- 후크 등록/해제 ----------
     def start(self):
@@ -580,18 +592,27 @@ class Engine:
                 self.buffer = ""
                 self._generation += 1
 
-    def _on_physical_keydown(self):
-        """보조 저수준 후크(SelfEventMonitor)가 실제 물리 키다운을 감지할 때마다 호출.
+    def _on_physical_key(self, vk, is_down):
+        """보조 저수준 후크(SelfEventMonitor)가 실제 물리 키 이벤트를 감지할 때마다 호출.
 
-        확장이 진행 중일 때만 의미가 있다 — 전송 스레드가 다음 단계를 보내기 전에
-        generation을 확인해 남은 단계를 취소하도록 한다. 확장 중이 아닐 때는 아무
-        일도 하지 않는다(일반 타이핑마다 락을 잡지 않기 위해 먼저 가볍게 확인한다).
+        약어를 매칭시킨 마지막 글자가 "키를 오래 눌러서" OS 자동반복(auto-repeat)을
+        일으키면, 그 반복 키다운은 이 후크에도 그대로 잡힌다. 사용자가 아직 그 키를
+        떼지도 않았는데 "새로 뭔가를 입력했다"고 오판해서 확장을 취소해버리면, 느리게
+        (키를 길게 눌러 타이핑) 입력할 때 약어가 자꾸 확장되지 않는 문제가 생긴다
+        (실사용 환경에서 확인됨). 그래서 "이미 눌려 있던 키의 반복 다운"과 "새로 누른
+        키"를 vkCode 단위로 구분한다 — 이미 눌려 있던 키의 반복이면 조용히 무시하고,
+        정말 다른 키가 새로 눌렸을 때만 확장을 취소 대상으로 표시한다. 눌림 상태
+        추적(self._physical_down_vks) 자체는 확장 여부와 무관하게 항상 정확히
+        유지해야 하므로 락 밖에서 먼저 판단하지 않고, 매번 락을 잡고 갱신한다.
         """
-        if not self._expanding:
-            return
         with self._lock:
-            if self._expanding:
-                self._generation += 1
+            if is_down:
+                already_down = vk in self._physical_down_vks
+                self._physical_down_vks.add(vk)
+                if self._expanding and not already_down:
+                    self._generation += 1
+            else:
+                self._physical_down_vks.discard(vk)
 
     # ---------- 키보드 이벤트 처리 ----------
     def _on_event(self, event):
