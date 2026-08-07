@@ -241,10 +241,10 @@ def any_modifier_physically_down():
     눌려 있는데 논리적으로는 뗀 것처럼 되어 이후 입력이 잘못 처리되는 부작용이 있었다.
 
     약어 자체가 Shift가 필요한 문자로 끝나는 경우(예: '.>>'의 '>'), 매칭되는 바로 그
-    순간에는 물리적으로 Shift가 눌려 있는 게 사실상 당연하다. 이 경우 확장을 무기한
-    미루면(수정키를 뗄 때까지) 그 사이 사용자가 다른 키를 계속 치거나 클릭을 하면
-    엉뚱한 시점/위치에서 확장이 실행되거나 아예 실행되지 않는 문제가 생긴다. 그래서
-    `_wait_for_modifiers_released()` 로 아주 짧게만 대기한다.
+    순간에는 물리적으로 Shift가 눌려 있는 게 사실상 당연하다. `_wait_for_modifiers_
+    released()`가 이를 기다려주는데, "다른 키를 실제로 눌렀는지"(generation 변경)로
+    판단해 그만두므로, 사용자가 다른 키를 계속 치거나 클릭을 하면 즉시 취소되고, 그냥
+    Shift만 오래 붙들고 있는 것뿐이면 얼마가 걸리든(안전판 시간 전까지는) 기다려준다.
     """
     return any(user32.GetAsyncKeyState(vk) & 0x8000 for vk in
                (_VK_SHIFT, _VK_CONTROL, _VK_MENU, _VK_LWIN, _VK_RWIN))
@@ -505,6 +505,16 @@ class Engine:
         self.store = store
         self.on_expand = on_expand  # 확장 발생 시 콜백(통계/알림용), 선택
         self.buffer = ""
+        self._buffer_counts = []    # buffer와 길이가 항상 같음. buffer[i]가 실제로
+                                     # 몇 번의 물리 keydown(자동반복 포함)에 대응하는지.
+                                     # OS 자동반복으로 같은 문자가 중복으로 buffer에
+                                     # 들어가 접미사 일치가 깨지는 문제를 막기 위해,
+                                     # 반복 keydown은 새 문자를 추가하지 않고 이 카운트만
+                                     # 올린다(_feed 참고) — 대신 확장 시 백스페이스
+                                     # 개수는 반드시 이 실제 카운트 합으로 계산해야 한다.
+                                     # 그러지 않으면 반복으로 실제 문서에 더 들어간
+                                     # 글자가 지워지지 않고 그대로 남는다(_try_expand,
+                                     # _expand 참고).
         self._expanding = False      # 자기 자신이 만든 이벤트 무시용 플래그
         self._shift = False
         self._ctrl = False
@@ -514,6 +524,16 @@ class Engine:
         self._last_context = (None, None)  # (foreground_hwnd, focused_hwnd)
         self._generation = 0                # 클릭/포커스변경/물리입력감지/중지 시마다 증가
         self._physical_down_vks = set()     # 지금 실제로 눌려있는 물리 키(vkCode) 집합
+                                             # (SelfEventMonitor 전용, 확장 도중 실제
+                                             # 인터럽트 감지용 — 아래 _down_scan_codes와
+                                             # 목적이 다르다)
+        self._down_scan_codes = set()       # 지금 실제로 눌려있는 키의 scan_code 집합.
+                                             # `keyboard` 라이브러리 이벤트 스트림 자체에서
+                                             # (같은 스레드/순서로) 추적하므로 자동반복
+                                             # keydown을 buffer 피드 시점에 안전하게 걸러낼
+                                             # 수 있다. SelfEventMonitor의 vkCode 집합과는
+                                             # 별도 후크·다른 스레드 타이밍이라 그대로
+                                             # 재사용할 수 없어 따로 둔다.
         self._physical_monitor = SelfEventMonitor(self._on_physical_key)
 
     # ---------- 후크 등록/해제 ----------
@@ -580,6 +600,7 @@ class Engine:
             self._generation += 1
             self._shift = self._ctrl = self._alt = False
             self.buffer = ""
+            self._buffer_counts = []
 
     # ---------- 마우스 이벤트 처리 ----------
     def _on_mouse_event(self, event):
@@ -590,6 +611,7 @@ class Engine:
         if isinstance(event, mouse.ButtonEvent) and event.event_type == mouse.DOWN:
             with self._lock:
                 self.buffer = ""
+                self._buffer_counts = []
                 self._generation += 1
 
     def _on_physical_key(self, vk, is_down):
@@ -633,6 +655,21 @@ class Engine:
             self._alt = (event.event_type == "down")
             return
 
+        # 이 키가 "이미 눌려있던 키의 OS 자동반복 keydown"인지 scan_code로 판단한다.
+        # _expanding/enabled 여부와 무관하게 항상 정확히 추적해야 하므로(그래야 나중에
+        # 다시 활성화됐을 때도 눌림 상태가 맞다) 아래 이른 반환들보다 먼저 처리한다.
+        # scan_code가 0/None인 경우(일부 합성/특수 이벤트)는 서로 다른 키가 같은 값을
+        # 공유할 수 있어 반복 판정에 쓰지 않는다(안전하게 "반복 아님"으로 취급).
+        scan = event.scan_code
+        is_repeat = False
+        if event.event_type == "down":
+            if scan:
+                is_repeat = scan in self._down_scan_codes
+                self._down_scan_codes.add(scan)
+        else:
+            if scan:
+                self._down_scan_codes.discard(scan)
+
         if self._expanding:
             return
 
@@ -649,6 +686,7 @@ class Engine:
         with self._lock:
             if context != self._last_context:
                 self.buffer = ""
+                self._buffer_counts = []
                 self._generation += 1
             self._last_context = context
 
@@ -656,22 +694,28 @@ class Engine:
         if self._ctrl or self._alt:
             with self._lock:
                 self.buffer = ""
+                self._buffer_counts = []
             return
 
         if name == "backspace":
+            # 백스페이스는 반복 keydown이라도 실제로 매번 한 글자씩 지운다 — 다른
+            # 문자 키의 반복과 달리 여기서는 무시하면 buffer가 실제 문서보다 더
+            # 남게 된다.
             with self._lock:
                 self.buffer = self.buffer[:-1]
+                if self._buffer_counts:
+                    self._buffer_counts.pop()
             return
 
         if name == "space":
-            self._feed(" ")
+            self._feed(" ", is_repeat)
             return
 
         if len(name) == 1:
             ch = name
             if self._shift:
                 ch = SHIFT_MAP.get(ch, ch.upper())
-            self._feed(ch)
+            self._feed(ch, is_repeat)
             return
 
         # 위에서 처리되지 않은 모든 키(F1~F24, Windows 키, 메뉴 키, CapsLock, 방향키,
@@ -683,16 +727,32 @@ class Engine:
         # 수 있고, 그런 동작은 백스페이스로 되돌릴 수 없기 때문이다.
         with self._lock:
             self.buffer = ""
+            self._buffer_counts = []
 
-    def _feed(self, ch):
-        """버퍼에 문자 추가 후 매칭 시도. 버퍼 길이는 등록된 약어 중 가장 긴 것에 맞춰 조정."""
+    def _feed(self, ch, is_repeat=False):
+        """버퍼에 문자 추가 후 매칭 시도. 버퍼 길이는 등록된 약어 중 가장 긴 것에 맞춰 조정.
+
+        is_repeat=True(같은 키가 눌린 채로 생긴 OS 자동반복)면 새 논리 문자를 buffer에
+        추가하지 않고, 마지막 문자에 대응하는 실제 keydown 횟수(_buffer_counts[-1])만
+        올린다. 그러지 않으면 약어 중간 글자가 중복으로 buffer에 들어가 정확한 접미사
+        일치가 깨져 확장이 조용히 실행되지 않는다 — 키를 오래 눌러 타이핑하는(느리게/
+        꾹 눌러 입력하는) 사용자에게서 실사용 환경에서 확인된 문제다. 다만 그 반복
+        keydown도 실제 문서에는 그대로 한 글자 더 입력되므로, 이 실제 횟수는 나중에
+        확장 시 지워야 할 백스페이스 개수 계산(_try_expand, _expand)에 반드시 반영해야
+        한다 — 그래서 무시하지 않고 카운트로만 흡수한다.
+        """
         mapping = self.store.get_map()
         max_abbr_len = max((len(a) for a in mapping), default=0)
         cap = max(MIN_BUFFER, max_abbr_len + 1)
         with self._lock:
-            self.buffer += ch
-            if len(self.buffer) > cap:
-                self.buffer = self.buffer[-cap:]
+            if is_repeat and self._buffer_counts:
+                self._buffer_counts[-1] += 1
+            else:
+                self.buffer += ch
+                self._buffer_counts.append(1)
+                if len(self.buffer) > cap:
+                    self.buffer = self.buffer[-cap:]
+                    self._buffer_counts = self._buffer_counts[-cap:]
 
         mode = self.store.settings.get("trigger_mode", "instant")
         if mode == "delimiter":
@@ -709,9 +769,13 @@ class Engine:
         match_case = self.store.settings.get("match_case", True)
         with self._lock:
             buf = self.buffer
-        # delimiter 모드: 구분자를 제외한 부분에서 매칭
+            counts = list(self._buffer_counts)
+        # delimiter 모드: 구분자를 제외한 부분에서 매칭. 구분자 자신의 실제 keydown
+        # 횟수(반복될 수도 있음)는 따로 떼어 기억해둔다 — 백스페이스 개수 계산에 필요.
+        delim_real_count = 0
         if delimiter is not None and buf.endswith(delimiter):
             buf = buf[:-1]
+            delim_real_count = counts.pop() if counts else 1
 
         if match_case:
             best = self._longest_suffix_match(buf, mapping.keys())
@@ -729,28 +793,35 @@ class Engine:
 
         if best is None:
             return
-        self._expand(best, mapping[best], delimiter)
+        # 약어의 논리 글자 수(len(best))가 아니라, 그 글자들에 대응하는 실제 keydown
+        # 횟수의 합을 지워야 한다 — OS 자동반복으로 buffer에는 안 남았지만 실제
+        # 문서에는 들어간 중복 글자가 있을 수 있기 때문이다(_feed 참고).
+        abbr_real_count = sum(counts[-len(best):]) if counts else len(best)
+        self._expand(best, mapping[best], delimiter, abbr_real_count, delim_real_count)
 
-    @staticmethod
-    def _wait_for_modifiers_released(timeout=0.4, interval=0.005):
-        """Shift/Ctrl/Alt/Win이 물리적으로 눌려 있으면 짧게(기본 400ms) 기다린다.
+    def _wait_for_modifiers_released(self, gen_at_start, timeout=5.0, interval=0.005):
+        """Shift/Ctrl/Alt/Win이 물리적으로 눌려 있으면 풀릴 때까지 기다린다.
 
         약어 자체가 Shift가 필요한 문자로 끝나는 경우(예: '.>>'의 '>'), 매칭되는 바로
-        그 순간에는 Shift가 눌려 있는 게 당연하다 — 보통 수십~수백 ms 안에 자연스럽게
-        떼어진다. 여기서 짧게 기다렸다가 진행하면 뒤따르는 백스페이스/커서이동이
-        Shift+Backspace, Shift+Left(선택) 등으로 해석되는 사고를 막으면서도, 시간이
-        걸리는 건 이 짧은 대기뿐이라 "나중에 엉뚱한 시점/위치에서 실행"되는 문제가
-        생기지 않는다. 시간 안에 안 풀리면 이번 확장은 포기한다(False) — 무기한
-        기다리지 않는다.
+        그 순간에는 Shift가 눌려 있는 게 당연하다. 여기서 풀릴 때까지 기다렸다가
+        진행하면 뒤따르는 백스페이스/커서이동이 Shift+Backspace, Shift+Left(선택) 등으로
+        해석되는 사고를 막을 수 있다.
 
-        타임아웃은 120ms로 시작했으나, 약어가 Shift가 필요한 문자로 "두 번 연속" 끝나는
-        경우(`;>>` → `>`+`>` 처럼 Shift를 계속 누른 채 같은 키를 두 번 눌러야 하는 조합)
-        실제로는 사용자가 두 키를 다 떼는 데 120ms를 넘기는 일이 흔해, 확장이 아무
-        피드백 없이 조용히 취소되는 문제가 있었다. 400ms로 늘려 이런 조합에서도
-        안정적으로 풀리도록 한다.
+        예전에는 고정된 타임아웃(120ms → 400ms로 늘렸었음) 안에 안 풀리면 이번 확장을
+        조용히 포기했다. 하지만 느리게/신중하게 타이핑하는 사용자는 Shift를 뗄 때까지
+        400ms보다 훨씬 오래 걸리는 경우가 실사용 환경에서 확인됐다 — 특히 특수문자로
+        끝나는 약어일수록 이 문제에 더 취약했다(일반 문자 약어는 이 대기 자체를 거치지
+        않기 때문). 그래서 고정 시간 대신, 정말 "다른 입력이 실제로 있었는지"
+        (generation 변경)로 판단한다: 사용자가 그저 그 확장을 마치려고 Shift를 오래
+        붙들고 있는 것뿐이라면 얼마나 걸리든 기다려주고, 실제로 다른 키를 새로
+        누르거나 확장이 다른 이유로 취소된 순간에만 즉시 그만둔다. timeout(기본 5초)은
+        하드웨어/드라이버 이상으로 GetAsyncKeyState가 영구히 눌림 상태를 보고하는 것
+        같은 극단적 상황에 대한 안전판일 뿐이다.
         """
         deadline = time.monotonic() + timeout
         while any_modifier_physically_down():
+            if self._generation_changed(gen_at_start):
+                return False
             if time.monotonic() >= deadline:
                 return False
             time.sleep(interval)
@@ -766,8 +837,13 @@ class Engine:
                     best = cand
         return best
 
-    def _expand(self, abbr, text, delimiter):
+    def _expand(self, abbr, text, delimiter, abbr_real_count, delim_real_count):
         """확장을 준비하고, 실제 단계별 SendInput 전송은 별도 스레드에 맡긴다.
+
+        abbr_real_count/delim_real_count: 각각 약어와 구분자에 대응하는 실제 keydown
+        횟수(자동반복 포함, _try_expand가 계산). len(abbr)/1을 그대로 쓰지 않는 이유는
+        위 설명 참고 — OS 자동반복으로 buffer에는 중복 없이 남았지만 실제 문서에는
+        더 들어간 글자가 있을 수 있어, 그만큼 백스페이스를 더 보내야 하기 때문이다.
 
         `keyboard` 라이브러리는 등록한 콜백(`_on_event`)을 전용 처리 스레드 하나에서
         큐를 비우며 순서대로 호출한다. 만약 여기서 `time.sleep()`으로 그 스레드
@@ -802,10 +878,11 @@ class Engine:
             return
 
         try:
-            if not self._wait_for_modifiers_released():
-                # 수정키를 계속 누르고 있어 안전하게 이번 확장을 포기한다.
+            if not self._wait_for_modifiers_released(gen_at_start):
+                # 수정키를 계속 누르고 있어 안전하게 이번 확장을 포기했거나(안전판
+                # 시간 초과), 기다리는 동안 실제로 다른 입력이 있어 취소됐다.
                 print(f"[engine] '{abbr}' 확장 포기: 수정키(Shift/Ctrl/Alt/Win)가 "
-                      "제한 시간 안에 떨어지지 않았습니다.")
+                      "떨어지지 않았거나 그 사이 다른 입력이 감지되었습니다.")
                 self._finish_expand()
                 return
 
@@ -820,10 +897,11 @@ class Engine:
 
             expanded, cursor_back = self._render(text)
 
-            # 삭제할 글자 수 = 약어 길이 (+ delimiter 모드면 구분자 1글자)
-            backspaces = len(abbr)
+            # 삭제할 글자 수 = 약어에 대응하는 실제 keydown 횟수 (+ delimiter 모드면
+            # 구분자의 실제 keydown 횟수)
+            backspaces = abbr_real_count
             if delimiter is not None:
-                backspaces += 1
+                backspaces += delim_real_count
                 # 구분자는 확장 뒤에 다시 넣어준다 (사용자가 친 공백 유지)
                 expanded_tail = delimiter
             else:
@@ -862,6 +940,7 @@ class Engine:
         """
         with self._lock:
             self.buffer = ""
+            self._buffer_counts = []
             self._expanding = False
             self._shift = bool(user32.GetAsyncKeyState(_VK_SHIFT) & 0x8000)
             self._ctrl = bool(user32.GetAsyncKeyState(_VK_CONTROL) & 0x8000)
