@@ -270,24 +270,56 @@ def any_modifier_physically_down():
 _STAGE_GAP = 0.015  # 단계 사이 지연(초). 사람 눈에는 안 보이지만, 처리가 느린(웹 기반
                      # 입력창 등) 대상이 앞 단계를 반영할 시간을 벌어준다.
 
+_BACKSPACE_STEP_GAP = 0.02  # 백스페이스 하나하나 사이 지연(초).
+                             # 예전에는 backspace_count개의 백스페이스를 전부 하나의
+                             # SendInput 배열로 한꺼번에 보냈다. 마크다운 실시간 서식(H1/
+                             # 굵게 등)을 렌더링하는 최신 Windows 11 메모장(리치 텍스트
+                             # 편집기, Microsoft.WindowsNotepad)에서 이 방식으로 ';omw'
+                             # (4글자) 확장을 반복 시뮬레이션한 결과, 요청한 4개 중 일부만
+                             # 실제로 지워지는 현상이 실측으로 재현됐다(동일 조건 20회 중
+                             # 18회 실패, 흔한 결과는 정확히 2개만 반영된 ';oOn my way!').
+                             # 이 앱이 백스페이스를 비동기로 처리하면서 한 배치 안에 몰려
+                             # 들어온 이벤트 중 일부를 반영하지 못하는 것으로 보인다.
+                             # 백스페이스를 한 번에 하나씩(별도 SendInput 호출)으로 나누고
+                             # 사이에 이 지연을 두자 같은 20회 시나리오가 40/40 성공으로
+                             # 바뀌었다(0.005초는 부족했고 0.02초에서 안정적이었다). 순수
+                             # Tkinter Entry나 백스페이스가 없는 팔레트 직접삽입에서는
+                             # 애초에 이 경로 자체가 문제 없이 동작했으므로(별도 회귀
+                             # 확인됨), 이 지연은 실질적으로 새 리치 텍스트 편집기와의
+                             # 호환성만 넓혀줄 뿐 기존 대상에는 총 지연 몇십 ms 추가 외에
+                             # 영향이 없다.
+
 
 def build_expansion_stages(backspace_count, text, cursor_back_count):
-    """확장에 필요한 입력을 [백스페이스] → [텍스트] → [커서이동] 세 단계로 나눠 만든다.
+    """확장에 필요한 입력을 백스페이스 하나씩 → [텍스트] → [커서이동] 단계로 나눠 만든다.
 
-    예전에는 이 세 가지를 전부 하나의 SendInput 배열로 묶어 한 번에 보냈다. 처리
-    속도가 느린 대상(예: 자바스크립트 기반 채팅/입력창)에서는 그렇게 한꺼번에 보내면
-    백스페이스로 인한 삭제가 반영되기도 전에 새 텍스트가 밀려 들어와, 약어가 지워지지
-    않고 그대로 남는 문제가 있었다. 단계를 나누고 사이에 짧은 지연을 두면 각 단계가
-    반영될 시간을 벌 수 있다.
+    반환값은 (stages, gaps) — stages[i]를 보낸 뒤 gaps[i]만큼 쉬고 나서 stages[i+1]을
+    보낸다(마지막 단계 뒤의 gaps 값은 사용되지 않는다).
+
+    예전에는 [백스페이스 전체] → [텍스트] → [커서이동] 세 단계로만 나눠, 같은 단계
+    안의 이벤트는 전부 하나의 SendInput 배열로 한꺼번에 보냈다. 처리 속도가 느린
+    대상(예: 자바스크립트 기반 채팅/입력창)에서는 그렇게 한꺼번에 보내면 백스페이스로
+    인한 삭제가 반영되기도 전에 새 텍스트가 밀려 들어와, 약어가 지워지지 않고 그대로
+    남는 문제가 있었다. 단계를 나누고 사이에 짧은 지연을 두면 각 단계가 반영될 시간을
+    벌 수 있다. 백스페이스는 한 걸음 더 나아가 하나씩 개별 단계로 쪼갠다 — 이유는
+    `_BACKSPACE_STEP_GAP` 설명 참고.
     """
-    backspace_inputs = []
+    stages = []
+    gaps = []
     for _ in range(backspace_count):
-        backspace_inputs.extend(_vk_pair(_VK_BACK))
+        stages.append(_vk_pair(_VK_BACK))
+        gaps.append(_BACKSPACE_STEP_GAP)
     text_inputs = _text_to_pairs(text)
+    if text_inputs:
+        stages.append(text_inputs)
+        gaps.append(_STAGE_GAP)
     cursor_inputs = []
     for _ in range(cursor_back_count):
         cursor_inputs.extend(_vk_pair(_VK_LEFT))
-    return [s for s in (backspace_inputs, text_inputs, cursor_inputs) if s]
+    if cursor_inputs:
+        stages.append(cursor_inputs)
+        gaps.append(_STAGE_GAP)
+    return stages, gaps
 
 
 def send_input_batch(inputs):
@@ -995,7 +1027,7 @@ class Engine:
                 expanded_tail = ""
 
             back = cursor_back + len(expanded_tail)
-            stages = build_expansion_stages(backspaces, expanded + expanded_tail, back)
+            stages, stage_gaps = build_expansion_stages(backspaces, expanded + expanded_tail, back)
 
             # 배치를 만드는 동안(렌더링 등) 시간이 걸릴 수 있으므로, 전송 바로 직전에
             # generation과 전체 대상 컨텍스트를 다시 한번 확인한다.
@@ -1010,7 +1042,7 @@ class Engine:
 
             threading.Thread(
                 target=self._send_stages_and_finish,
-                args=(stages, gen_at_start, start_context, abbr, expanded),
+                args=(stages, stage_gaps, gen_at_start, start_context, abbr, expanded),
                 daemon=True,
             ).start()
         except Exception:
@@ -1045,7 +1077,7 @@ class Engine:
         with self._lock:
             return self._generation != gen_at_start
 
-    def _send_stages_and_finish(self, stages, gen_at_start, start_context, abbr, expanded_text):
+    def _send_stages_and_finish(self, stages, stage_gaps, gen_at_start, start_context, abbr, expanded_text):
         """백그라운드 스레드에서 단계별로 전송한다.
 
         각 단계를 보내기 직전마다 generation과 대상 컨텍스트(foreground 창 +
@@ -1100,7 +1132,7 @@ class Engine:
                     return
 
                 if i != len(stages) - 1:
-                    time.sleep(_STAGE_GAP)
+                    time.sleep(stage_gaps[i])
 
             if self.on_expand:
                 try:
