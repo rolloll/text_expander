@@ -9,9 +9,14 @@
 
 저장 위치
 ---------
-기본적으로 실행 파일(exe)/스크립트와 같은 폴더에 저장한다(휴대용 사용을 위해 사용자가
-명시적으로 요청한 방식). 다만 Program Files 등 쓰기 권한이 없는 폴더에 설치된 경우
-%LOCALAPPDATA%\\Brevia 로 자동 폴백한다.
+항상 `C:\\Brevia`에 저장한다 — 실행 파일을 어느 폴더에 두든, GitHub에서 새로 받아
+실행 파일 자체가 새 폴더에 있든 데이터 위치가 항상 동일하게 유지되도록 사용자가
+명시적으로 요청한 방식이다. `C:\\Brevia`를 만들거나 쓸 수 없는 예외적인 경우(권한
+정책이 막힌 환경 등)에만 `%LOCALAPPDATA%\\Brevia`로 폴백한다.
+
+예전 버전(포터블 방식 — 실행 파일과 같은 폴더에 저장)을 쓰던 사용자를 위해, `C:\\Brevia`에
+아직 데이터가 전혀 없는데 실행 파일 옆에 예전 데이터가 남아있으면 최초 실행 시 한 번만
+복사해온다(원본은 삭제하지 않음 — `_migrate_from_legacy_location_if_needed` 참고).
 
 일관성 원칙 (write-before-commit)
 ---------------------------------
@@ -27,6 +32,7 @@ import datetime
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import threading
@@ -71,25 +77,71 @@ def _appdata_fallback_dir():
     return d
 
 
+FIXED_BASE_DIR = r"C:\Brevia"
+
+
 def _resolve_base_dir():
-    """exe/스크립트 폴더에 쓰기 가능하면 그곳을, 아니면 AppData로 폴백.
+    """데이터 위치를 항상 `C:\\Brevia`로 고정한다. 그 폴더 자체를 만들거나 쓸 수 없는
+    예외적인 경우(회사 정책으로 C:\\ 루트 쓰기가 막힌 환경 등)에만 AppData로 폴백한다.
 
     쓰기 가능 여부 확인은 고정된 파일명을 쓰고 지우는 대신 tempfile.mkstemp로 유일한
     임시 파일을 만들어 확인한다 — 우연히 같은 이름의 기존 파일이 있어도 지우지 않는다.
     """
-    candidate = _default_base_dir()
     try:
-        fd, probe_path = tempfile.mkstemp(prefix=".brevia-write-test-", dir=candidate)
+        os.makedirs(FIXED_BASE_DIR, exist_ok=True)
+        fd, probe_path = tempfile.mkstemp(prefix=".brevia-write-test-", dir=FIXED_BASE_DIR)
         os.close(fd)
         os.unlink(probe_path)
-        return candidate
-    except OSError:
+        return FIXED_BASE_DIR
+    except OSError as e:
         fallback = _appdata_fallback_dir()
-        print(f"[store] '{candidate}' 쓰기 불가 → '{fallback}' 사용")
+        print(f"[store] '{FIXED_BASE_DIR}' 사용 불가({e}) → '{fallback}' 사용")
         return fallback
 
 
+def _migrate_from_legacy_location_if_needed(base_dir):
+    """`C:\\Brevia`(또는 그 폴백)에 아직 데이터가 하나도 없는데, 예전 포터블 방식(실행
+    파일과 같은 폴더에 저장)으로 남아있는 실제 데이터가 있으면 최초 실행 시 한 번만
+    옮겨온다. 새로 GitHub에서 내려받아 처음 실행하는 경우는 애초에 옮길 대상 파일이
+    없으므로 이 함수는 아무것도 하지 않는다 — 항상 C:\\Brevia에서 새로 시작한다.
+
+    복사이지 이동이 아니다: 원본은 그대로 남겨둬서, 혹시 이 판단이 틀렸거나(예: 같은
+    실행 파일을 우연히 다른 위치에도 복사해 둔 경우) 문제가 생겨도 예전 데이터를 잃지
+    않는다.
+    """
+    already_has_data = os.path.exists(os.path.join(base_dir, "settings.json")) or any(
+        os.path.exists(os.path.join(base_dir, name))
+        for name in ("snippets.json",)
+    ) or any(
+        re.fullmatch(r"snippets_[A-Za-z0-9_-]+\.json", name)
+        for name in (os.listdir(base_dir) if os.path.isdir(base_dir) else [])
+    )
+    if already_has_data:
+        return
+
+    legacy_dir = _default_base_dir()
+    if os.path.normcase(os.path.abspath(legacy_dir)) == os.path.normcase(os.path.abspath(base_dir)):
+        return
+    if not os.path.isdir(legacy_dir):
+        return
+
+    moved = []
+    for name in os.listdir(legacy_dir):
+        if name == "settings.json" or name == "snippets.json" or re.fullmatch(r"snippets_[A-Za-z0-9_-]+\.json", name):
+            src = os.path.join(legacy_dir, name)
+            if not os.path.isfile(src):
+                continue
+            try:
+                shutil.copy2(src, os.path.join(base_dir, name))
+                moved.append(name)
+            except OSError as e:
+                print(f"[store] 기존 데이터 이전 실패({name}): {e}")
+    if moved:
+        print(f"[store] 이전 버전의 데이터를 '{legacy_dir}' → '{base_dir}'로 옮겼습니다: {', '.join(moved)}")
+
+
 BASE_DIR = _resolve_base_dir()
+_migrate_from_legacy_location_if_needed(BASE_DIR)
 SETTINGS_PATH = os.path.join(BASE_DIR, "settings.json")
 LEGACY_PATH = os.path.join(BASE_DIR, "snippets.json")  # 구버전 단일 파일
 
@@ -199,12 +251,18 @@ def _sanitize_snippets(raw, source_desc, warnings):
             continue
         note = item.get("note", "")
         abbr = item["abbr"]
+        # enabled 필드가 없는 레코드(구버전 데이터)는 True로 취급 — 이 필드가 생기기 전
+        # 저장된 모든 기존 약어가 도입 시점에 갑자기 꺼진 것처럼 보이면 안 되기 때문이다.
+        enabled = item.get("enabled", True)
         if abbr in by_abbr:
             warnings.append(f"{source_desc}: 약어 '{abbr}' 이 중복되어 마지막 값으로 유지했습니다.")
             destructive = True
         else:
             order.append(abbr)
-        by_abbr[abbr] = {"abbr": abbr, "text": item["text"], "note": note if isinstance(note, str) else ""}
+        by_abbr[abbr] = {
+            "abbr": abbr, "text": item["text"], "note": note if isinstance(note, str) else "",
+            "enabled": enabled if isinstance(enabled, bool) else True,
+        }
 
     casefold_seen = {}
     for abbr in order:
@@ -511,12 +569,13 @@ class Store:
             return list(self.data.get(lang, []))
 
     def get_map(self):
-        """엔진 매칭용 {약어: 텍스트}. 활성 언어들을 순서대로 합침(뒤가 우선)."""
+        """엔진 매칭용 {약어: 텍스트}. 활성 언어들을 순서대로 합침(뒤가 우선).
+        개별적으로 꺼둔(enabled=False) 항목은 제외한다."""
         with self._lock:
             m = {}
             for lang in self.active_languages():
                 for s in self.data.get(lang, []):
-                    if s.get("abbr"):
+                    if s.get("abbr") and s.get("enabled", True):
                         m[s["abbr"]] = s["text"]
             return m
 
@@ -576,7 +635,7 @@ class Store:
                         found = True
                         break
             if not found:
-                candidate.append({"abbr": abbr, "text": text, "note": note})
+                candidate.append({"abbr": abbr, "text": text, "note": note, "enabled": True})
 
             self._atomic_write(_lang_path(lang), {"snippets": candidate})  # 실패 시 예외, self.data 그대로
             self.data[lang] = candidate
@@ -584,6 +643,23 @@ class Store:
     def delete(self, lang, abbr):
         with self._lock:
             candidate = [s for s in self.data.get(lang, []) if s["abbr"] != abbr]
+            self._atomic_write(_lang_path(lang), {"snippets": candidate})
+            self.data[lang] = candidate
+
+    def set_enabled(self, lang, abbr, enabled):
+        """스니펫 하나를 켜거나 끈다(항목 자체는 삭제하지 않고 매칭에서만 제외).
+        약어를 찾지 못하면 조용히 아무 일도 하지 않는다(다른 뷰가 갱신 전 상태로
+        토글을 눌러도 안전하게 무시)."""
+        with self._lock:
+            candidate = copy.deepcopy(self.data.get(lang, []))
+            found = False
+            for s in candidate:
+                if s["abbr"] == abbr:
+                    s["enabled"] = bool(enabled)
+                    found = True
+                    break
+            if not found:
+                return
             self._atomic_write(_lang_path(lang), {"snippets": candidate})
             self.data[lang] = candidate
 
@@ -787,10 +863,12 @@ class Store:
                 invalid += 1
                 continue
             note = item.get("note", "")
+            enabled = item.get("enabled", True)
             parsed.append({
                 "abbr": abbr.strip(),
                 "text": text,
                 "note": note if isinstance(note, str) else "",
+                "enabled": enabled if isinstance(enabled, bool) else True,
             })
 
         with self._lock:

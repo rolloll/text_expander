@@ -12,10 +12,13 @@ python app.py
 - 부팅 시 자동 실행: `run_silent.vbs` 바로가기를 `shell:startup` 폴더에 추가
 
 ## 파일 구성
-- `app.py` — 메인 실행 (단일 인스턴스 뮤텍스 + 트레이 + 설정 창 루프)
+- `app.py` — 메인 실행 (단일 인스턴스 뮤텍스 + 트레이 + 설정 창 루프 + 업데이트 확인)
 - `engine.py` — 키보드/마우스 후크 + 대치 엔진 (클립보드 없이 SendInput으로 직접 입력)
 - `gui.py` — 설정/편집 창 (Tkinter)
-- `store.py` — 스니펫/설정 저장 (언어별 JSON, 스키마 검증, AppData 폴백)
+- `store.py` — 스니펫/설정 저장 (언어별 JSON, 스키마 검증). 데이터 위치는 항상
+  `C:\Brevia`로 고정(그 폴더 자체를 못 쓰는 예외적인 경우에만 AppData로 폴백)
+- `theme.py` — 색상/폰트 등 디자인 시스템 토큰. UI 색을 바꿀 땐 여기 한 곳만 고치면 됨
+- `updater.py` — GitHub 릴리스 확인/다운로드/자기 교체 (아래 "릴리스 배포" 참고)
 - `bump_version.py` — 빌드마다 버전 번호를 증가시키고 관련 파일을 생성 (build.bat이 호출)
 
 ## exe 빌드하기
@@ -35,6 +38,23 @@ python app.py
 
 exe가 실행 중이면 PyInstaller가 파일을 덮어쓸 수 없으므로, 빌드 전에 실행 중인
 `Brevia.exe`를 먼저 종료해야 합니다.
+
+## 릴리스 배포 (자동 업데이트가 실제로 동작하려면 필수)
+`build.bat`으로 zip을 만드는 것만으로는 기존 사용자에게 업데이트 알림이 가지 않습니다.
+`updater.py`는 **GitHub Releases**(태그 + 첨부 파일)를 확인하는데, 로컬 `releases\` 폴더의
+zip은 여기 자동으로 올라가지 않기 때문입니다. 새 버전을 실제로 배포하려면 빌드 후 이
+단계를 반드시 거쳐야 합니다:
+```powershell
+git tag vX.Y.Z          # VERSION 파일의 값과 정확히 일치시킬 것 (예: v1.0.20)
+git push origin vX.Y.Z
+gh release create vX.Y.Z "releases\Brevia-vX.Y.Z.zip" --title "vX.Y.Z" --notes "변경 내용"
+```
+`updater.py`는 최신 릴리스의 태그를 `_version.py`의 현재 버전과 비교해서, 더 새 태그가
+있으면 사용자에게 물어본 뒤 그 릴리스에 첨부된 zip(안의 `Brevia.exe`)을 받아 실행 중인
+exe를 교체+재시작한다(윈도우가 실행 중 파일을 잠그므로, 현재 프로세스가 완전히 끝날
+때까지 기다리는 배치 스크립트를 통해 처리 — 자세한 동작은 `updater.py` 문서 주석 참고).
+소스에서 `python app.py`로 실행 중일 때는(`sys.frozen`이 아님) 교체할 단일 exe가 없으므로
+자동으로 건너뜁니다.
 
 ## 배포 시 고려사항 (서명 / SmartScreen)
 exe는 기본적으로 **서명되지 않은 상태**로 빌드됩니다. 배포 대상과 채널에 따라 아래를

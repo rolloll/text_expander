@@ -11,8 +11,10 @@ root.after()로 메인 스레드에 넘겨서 수행한다.
 """
 import ctypes
 import sys
+import threading
 import tkinter as tk
 import tkinter.font as tkfont
+from tkinter import messagebox
 
 from PIL import Image, ImageDraw
 import pystray
@@ -20,8 +22,15 @@ import pystray
 from store import Store
 from engine import Engine
 from gui import SettingsWindow
+import theme
+import updater
 
-DEFAULT_FONT_FAMILY = "맑은 고딕"
+try:
+    from _version import __version__
+except ImportError:
+    __version__ = None  # 아직 빌드된 적 없는 소스 실행 상태 — 업데이트 확인은 건너뜀
+
+DEFAULT_FONT_FAMILY = theme.FONT_FAMILY
 _NAMED_FONTS = (
     "TkDefaultFont", "TkTextFont", "TkFixedFont", "TkMenuFont",
     "TkHeadingFont", "TkCaptionFont", "TkSmallCaptionFont",
@@ -30,7 +39,7 @@ _NAMED_FONTS = (
 
 
 def _apply_default_font(root):
-    """Tk 네임드 폰트를 전부 맑은 고딕으로 바꾼다.
+    """Tk 네임드 폰트를 전부 기본 폰트(theme.FONT_FAMILY)로 바꾼다.
 
     ttk 위젯, 일반 tk 위젯(Text 등), messagebox/simpledialog 창까지 전부 이
     네임드 폰트들을 참조하므로, 여기서 한 번만 바꾸면 이 root에서 만들어지는
@@ -83,18 +92,14 @@ def _acquire_single_instance():
 
 
 def make_icon_image(enabled=True):
-    """트레이 아이콘 이미지를 그린다 (외부 파일 불필요)."""
+    """트레이 아이콘 이미지를 그린다 (외부 파일 불필요). 디자인 시스템의 포인트
+    색(theme.ACCENT)을 그대로 써서 창 UI와 톤을 맞춘다."""
     size = 64
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
-    bg = (46, 125, 209) if enabled else (140, 140, 140)  # 켜짐=파랑, 꺼짐=회색
-    d.rounded_rectangle([4, 4, size - 4, size - 4], radius=12, fill=bg)
-    # 가운데 'B' 글자 느낌 (세로 막대 + 위아래 볼록한 덩어리, 안쪽은 배경색으로 파서 구멍 표현)
-    d.rectangle([20, 16, 28, 48], fill="white")
-    d.rounded_rectangle([24, 16, 44, 31], radius=7, fill="white")
-    d.rounded_rectangle([24, 31, 46, 48], radius=8, fill="white")
-    d.rounded_rectangle([30, 19, 40, 28], radius=4, fill=bg)
-    d.rounded_rectangle([30, 34, 42, 45], radius=5, fill=bg)
+    bg = theme.ACCENT if enabled else theme.MUTED_45  # 켜짐=포인트색, 꺼짐=회색
+    d.rounded_rectangle([4, 4, size - 4, size - 4], radius=10, fill=bg)
+    theme.draw_b_mark(d, fg="white", cutout=bg)
     return img
 
 
@@ -161,6 +166,43 @@ class App:
         if self.icon:
             self.icon.icon = make_icon_image(self.store.settings.get("enabled", True))
 
+    # ---------- 자동 업데이트 ----------
+    def _check_for_updates(self):
+        """GitHub의 최신 릴리스를 백그라운드에서 확인한다. 네트워크 실패는
+        updater.py 안에서 이미 조용히 삼켜지므로 여기서는 신경 쓰지 않는다."""
+        updater.check_for_update_async(__version__, self._on_update_available)
+
+    def _on_update_available(self, info):
+        # check_for_update_async의 콜백은 백그라운드 스레드에서 불리므로, Tk 위젯을
+        # 다루는 나머지 작업은 반드시 메인 스레드로 넘겨야 한다.
+        self.root.after(0, lambda: self._prompt_update(info))
+
+    def _prompt_update(self, info):
+        unsaved_note = ""
+        if self.settings_win.win is not None and getattr(self.settings_win, "dirty", False):
+            unsaved_note = "\n\n주의: 설정 창에 저장하지 않은 편집 내용이 있으면 사라집니다."
+        if not messagebox.askyesno(
+                "업데이트 확인",
+                f"새 버전 {info['tag']}이(가) 있습니다. (현재: v{__version__})\n"
+                "지금 다운로드해서 업데이트할까요?" + unsaved_note):
+            return
+        threading.Thread(target=self._do_update, args=(info,), daemon=True).start()
+
+    def _do_update(self, info):
+        """백그라운드 스레드에서 다운로드 + 교체 스크립트 예약까지 수행한 뒤,
+        성공하면 메인 스레드에 앱 종료를 요청한다(실제 파일 교체는 이 프로세스가
+        완전히 끝난 뒤 별도 스크립트가 수행 — updater.download_and_apply 참고)."""
+        try:
+            applied = updater.download_and_apply(info["url"])
+        except Exception as e:
+            self.root.after(0, lambda: notify_error(f"업데이트 다운로드에 실패했습니다:\n{e}"))
+            return
+        if applied:
+            self.root.after(0, self._quit)
+        else:
+            self.root.after(0, lambda: notify_error(
+                "소스에서 직접 실행 중이라 자동 업데이트(실행 파일 교체)를 적용할 수 없습니다."))
+
     def _build_menu(self):
         return pystray.Menu(
             pystray.MenuItem("설정 열기", self._open_settings, default=True),
@@ -185,6 +227,9 @@ class App:
 
         # 시작하자마자 메인 창을 띄운다 (Breevy처럼 독립 창).
         self.root.after(0, self.settings_win.open)
+
+        # 업데이트 확인은 몇 초 늦춰서 시작 속도에 영향을 주지 않게 한다.
+        self.root.after(4000, self._check_for_updates)
 
         # 메인 스레드에서 Tkinter 루프
         try:
