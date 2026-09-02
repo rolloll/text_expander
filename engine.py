@@ -179,6 +179,21 @@ def _scan_code_for(vk):
     return _scan_code_cache[vk]
 
 
+_MAPVK_VSC_TO_VK = 1
+_vk_code_cache = {}
+
+
+def _vk_for_scan(scan):
+    """스캔 코드를 가상 키 코드(vk)로 역변환한다(캐시). `_scan_code_for`의 반대 방향.
+
+    확장을 트리거한 키의 vk를 알아내 SelfEventMonitor의 물리 눌림 집합에 미리
+    등록해두는 용도(Engine._expand 참고) — 두 독립된 후크 스레드가 같은 물리
+    keydown을 서로 다른 타이밍에 관측하면서 생기는 경쟁을 막기 위함이다."""
+    if scan not in _vk_code_cache:
+        _vk_code_cache[scan] = user32.MapVirtualKeyW(scan, _MAPVK_VSC_TO_VK)
+    return _vk_code_cache[scan]
+
+
 def _vk_pair(vk):
     scan = _scan_code_for(vk)
     down = _Input(_INPUT_KEYBOARD, _InputUnion(ki=_KeyBdInput(vk, scan, 0, 0, _SELF_EVENT_MARKER)))
@@ -738,15 +753,20 @@ class Engine:
                     self._buffer_counts.pop()
             return
 
+        # 이 키의 vk를 미리 알아둔다 — 이번 keydown이 확장을 트리거하는 경우, _expand()가
+        # SelfEventMonitor의 물리 눌림 집합에 이 vk를 미리 등록해 자기 자신의 keydown을
+        # "새로 눌린 다른 키"로 오인해 확장을 스스로 취소하는 경쟁을 막는 데 쓴다.
+        trigger_vk = _vk_for_scan(scan) if scan else 0
+
         if name == "space":
-            self._feed(" ", is_repeat)
+            self._feed(" ", is_repeat, trigger_vk)
             return
 
         if len(name) == 1:
             ch = name
             if self._shift:
                 ch = SHIFT_MAP.get(ch, ch.upper())
-            self._feed(ch, is_repeat)
+            self._feed(ch, is_repeat, trigger_vk)
             return
 
         # 위에서 처리되지 않은 모든 키(F1~F24, Windows 키, 메뉴 키, CapsLock, 방향키,
@@ -760,7 +780,7 @@ class Engine:
             self.buffer = ""
             self._buffer_counts = []
 
-    def _feed(self, ch, is_repeat=False):
+    def _feed(self, ch, is_repeat=False, trigger_vk=0):
         """버퍼에 문자 추가 후 매칭 시도. 버퍼 길이는 등록된 약어 중 가장 긴 것에 맞춰 조정.
 
         is_repeat=True(같은 키가 눌린 채로 생긴 OS 자동반복)면 새 논리 문자를 buffer에
@@ -788,11 +808,11 @@ class Engine:
         mode = self.store.settings.get("trigger_mode", "instant")
         if mode == "delimiter":
             if ch in DELIMITERS:
-                self._try_expand(mapping, delimiter=ch)
+                self._try_expand(mapping, delimiter=ch, trigger_vk=trigger_vk)
         else:  # instant
-            self._try_expand(mapping, delimiter=None)
+            self._try_expand(mapping, delimiter=None, trigger_vk=trigger_vk)
 
-    def _try_expand(self, mapping, delimiter):
+    def _try_expand(self, mapping, delimiter, trigger_vk=0):
         """버퍼 끝에서 일치하는 약어를 찾아 확장."""
         if not mapping:
             return
@@ -828,7 +848,7 @@ class Engine:
         # 횟수의 합을 지워야 한다 — OS 자동반복으로 buffer에는 안 남았지만 실제
         # 문서에는 들어간 중복 글자가 있을 수 있기 때문이다(_feed 참고).
         abbr_real_count = sum(counts[-len(best):]) if counts else len(best)
-        self._expand(best, mapping[best], delimiter, abbr_real_count, delim_real_count)
+        self._expand(best, mapping[best], delimiter, abbr_real_count, delim_real_count, trigger_vk)
 
     def _wait_for_modifiers_released(self, gen_at_start, timeout=5.0, interval=0.005):
         """Shift/Ctrl/Alt/Win이 물리적으로 눌려 있으면 풀릴 때까지 기다린다.
@@ -868,7 +888,7 @@ class Engine:
                     best = cand
         return best
 
-    def _expand(self, abbr, text, delimiter, abbr_real_count, delim_real_count):
+    def _expand(self, abbr, text, delimiter, abbr_real_count, delim_real_count, trigger_vk=0):
         """확장을 준비하고, 실제 단계별 SendInput 전송은 별도 스레드에 맡긴다.
 
         abbr_real_count/delim_real_count: 각각 약어와 구분자에 대응하는 실제 keydown
@@ -894,6 +914,24 @@ class Engine:
                 return
             self._expanding = True
             gen_at_start = self._generation
+            if trigger_vk:
+                # 이번 확장을 트리거한 바로 그 keydown을 SelfEventMonitor의 물리
+                # 눌림 집합에 미리 등록해둔다. SelfEventMonitor는 `keyboard`
+                # 라이브러리와는 별도 스레드에서 같은 물리 이벤트를 독립적으로
+                # 관측하므로, 이 keydown에 대한 SelfEventMonitor의 알림이 방금 위에서
+                # `_expanding = True`로 세팅된 뒤에 도착하는 경쟁이 실제로 일어날 수
+                # 있다 — 그러면 `_on_physical_key`가 "이미 눌려있던 키"가 아니라고
+                # 오판해(already_down=False) 자기 자신을 만든 keydown을 새로 눌린
+                # 다른 키로 착각해 generation을 올려버리고, 그 직후 실행되는
+                # `_wait_for_modifiers_released`가 그 즉시 "다른 입력이 감지됨"으로
+                # 판단해 확장을 스스로 취소한다. 약어가 Shift 등 수정키로 끝나
+                # 대기 루프가 실제로 도는 경우(예: ';>>')에만 이 경쟁 창이 관측될
+                # 만큼 벌어져, 실사용 환경에서 "가끔씩 특수문자 약어만 확장이 안
+                # 된다"는 증상으로 나타났다(직접 시뮬레이션으로 재현/확인함). 여기서
+                # 미리 등록해두면 나중에 도착하는 SelfEventMonitor의 알림은
+                # already_down=True로 보게 되어 조용히 무시된다 — 이는 이미 눌려
+                # 있는 키의 반복을 무시하는 기존 로직과 정확히 같은 안전한 처리다.
+                self._physical_down_vks.add(trigger_vk)
 
         if not self._physical_monitor.is_healthy():
             # 보조 물리입력 감시 후크가 죽었거나 설치되지 않았다 — 확장 도중 실제
