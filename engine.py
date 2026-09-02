@@ -60,6 +60,8 @@ DELIMITERS = set(" .,;:!?)]}\"'")
 
 MIN_BUFFER = 40  # 버퍼 기본/최소 길이. 등록된 약어 중 가장 긴 것에 맞춰 동적으로 늘어난다.
 
+WATCHDOG_INTERVAL = 20.0  # 보조 물리입력 감시 후크 상태를 주기적으로 재확인하는 간격(초).
+
 
 # ---------------------------------------------------------------------------
 # Win32 API 바인딩
@@ -535,6 +537,7 @@ class Engine:
                                              # 별도 후크·다른 스레드 타이밍이라 그대로
                                              # 재사용할 수 없어 따로 둔다.
         self._physical_monitor = SelfEventMonitor(self._on_physical_key)
+        self._watchdog_timer = None  # 보조 물리입력 감시 후크를 주기적으로 재확인하는 타이머
 
     # ---------- 후크 등록/해제 ----------
     def start(self):
@@ -553,7 +556,11 @@ class Engine:
         installed = []
         try:
             if not self._physical_monitor.start():
-                raise RuntimeError("보조 물리입력 감시 후크를 설치하지 못했습니다.")
+                # 앱 시작 시점의 일시적 타이밍 문제(다른 프로세스와의 후크 설치 경합 등)일
+                # 수 있으므로, 완전히 포기하기 전에 한 번 더 시도한다.
+                print("[engine] 보조 물리입력 감시 후크 설치 실패, 재시도합니다.")
+                if not self._physical_monitor.start():
+                    raise RuntimeError("보조 물리입력 감시 후크를 설치하지 못했습니다.")
             installed.append("physical_monitor")
 
             keyboard.hook(self._on_event)
@@ -563,6 +570,7 @@ class Engine:
             installed.append("mouse")
 
             self._hooked = True
+            self._start_watchdog()
             return True
         except Exception as exc:
             self._rollback_hooks(installed)
@@ -591,6 +599,9 @@ class Engine:
                 traceback.print_exc()
 
     def stop(self):
+        if self._watchdog_timer:
+            self._watchdog_timer.cancel()
+            self._watchdog_timer = None
         if self._hooked:
             keyboard.unhook(self._on_event)
             mouse.unhook(self._on_mouse_event)
@@ -601,6 +612,26 @@ class Engine:
             self._shift = self._ctrl = self._alt = False
             self.buffer = ""
             self._buffer_counts = []
+
+    # ---------- 워치독: 보조 물리입력 감시 후크 상태를 주기적으로 재확인/복구 ----------
+    def _start_watchdog(self):
+        self._watchdog_timer = threading.Timer(WATCHDOG_INTERVAL, self._watchdog_tick)
+        self._watchdog_timer.daemon = True
+        self._watchdog_timer.start()
+
+    def _watchdog_tick(self):
+        """SelfEventMonitor가 Windows에 의해 조용히 제거되는 경우(GC 지연, 절전모드
+        복귀, 백신/보안 소프트웨어 간섭 등으로 저수준 후크 콜백이 OS 타임아웃을
+        넘기면 실제로 발생한다)를 사용자가 확장을 시도하기 전에 미리 감지해
+        복구한다. 이 감시가 없으면 다음 확장 시도 때가 돼서야 문제를 발견하고,
+        그마저도 재시도 없이 곧장 기능을 꺼버려 '가끔씩 작동이 안 된다'는 증상으로
+        이어진다."""
+        if not self._hooked:
+            return
+        if not self._physical_monitor.is_healthy():
+            healed = self._physical_monitor.start()
+            print(f"[engine] 워치독: 보조 물리입력 감시 후크 {'복구됨' if healed else '복구 실패 — 다음 확장 시도 시 재시도'}")
+        self._start_watchdog()
 
     # ---------- 마우스 이벤트 처리 ----------
     def _on_mouse_event(self, event):
@@ -867,15 +898,21 @@ class Engine:
         if not self._physical_monitor.is_healthy():
             # 보조 물리입력 감시 후크가 죽었거나 설치되지 않았다 — 확장 도중 실제
             # 타이핑을 감지할 방법이 없으므로, 이번 확장을 강행하면 v1.0.8의 텍스트
-            # 손상 경쟁이 재현될 수 있다. 안전을 위해 아무것도 보내지 않고 즉시
-            # fail-closed 처리한다.
-            self._finish_expand()
-            print("[engine] 보조 물리입력 감시 후크가 비정상 상태라 확장을 중단했습니다.")
-            self._disable_expansion_with_warning(
-                "물리 입력 감시 기능에 문제가 생겨 대치 기능을 자동으로 껐습니다.\n\n"
-                "다른 보안 소프트웨어가 저수준 입력 후크를 차단했을 수 있습니다. "
-                "프로그램을 재시작한 뒤 문제가 계속되면 관리자에게 문의해 주세요.")
-            return
+            # 손상 경쟁이 재현될 수 있다. 다만 이 후크는 Windows가 통보 없이 조용히
+            # 내려버리는 경우(GC 지연, 절전모드 복귀 등)가 실사용 환경에서 흔하므로,
+            # 곧장 fail-closed 처리하기 전에 재설치를 한 번 시도한다 — 대부분의
+            # 경우 이 재설치만으로 즉시 정상화되며, 재시도 없이 매번 기능을 꺼버리면
+            # 사용자 입장에서 "가끔씩 작동이 안 된다"는 증상으로 보인다.
+            print("[engine] 보조 물리입력 감시 후크가 비정상 상태라 재설치를 시도합니다.")
+            if not self._physical_monitor.start():
+                self._finish_expand()
+                print("[engine] 보조 물리입력 감시 후크 재설치 실패 — 확장을 중단했습니다.")
+                self._disable_expansion_with_warning(
+                    "물리 입력 감시 기능에 문제가 생겨 대치 기능을 자동으로 껐습니다.\n\n"
+                    "다른 보안 소프트웨어가 저수준 입력 후크를 차단했을 수 있습니다. "
+                    "프로그램을 재시작한 뒤 문제가 계속되면 관리자에게 문의해 주세요.")
+                return
+            print("[engine] 보조 물리입력 감시 후크 재설치 성공 — 확장을 계속합니다.")
 
         try:
             if not self._wait_for_modifiers_released(gen_at_start):
