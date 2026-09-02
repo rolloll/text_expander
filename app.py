@@ -18,12 +18,16 @@ from tkinter import messagebox
 
 from PIL import Image, ImageDraw
 import pystray
+import keyboard
 
 from store import Store
 from engine import Engine
 from gui import SettingsWindow
+from overlays import CommandPalette, HudToast
 import theme
 import updater
+
+PALETTE_HOTKEY = "ctrl+;"
 
 try:
     from _version import __version__
@@ -112,17 +116,21 @@ class App:
                 + "\n".join(f"- {w}" for w in self.store.load_warnings[:8])
                 + ("\n..." if len(self.store.load_warnings) > 8 else "")
             )
-        self.engine = Engine(self.store)
+        self.engine = Engine(self.store, on_expand=self._on_expand)
 
         # Tkinter root (숨김). 실제 UI는 SettingsWindow(메인 창)이 담당.
         self.root = tk.Tk()
         _apply_default_font(self.root)
         self.root.withdraw()
+        self.hud = HudToast(self.root)
+        self.palette = CommandPalette(self.root, self.store, self.engine)
         self.settings_win = SettingsWindow(
             self.root, self.store,
             on_change=self._on_change,
             on_quit=self._quit_from_ui,
+            on_open_palette=self.palette.toggle,
         )
+        self._palette_hotkey_handle = None
 
         self.icon = None
 
@@ -149,7 +157,16 @@ class App:
     def _is_enabled(self, item=None):
         return self.store.settings.get("enabled", True)
 
+    def _unregister_palette_hotkey(self):
+        if self._palette_hotkey_handle is not None:
+            try:
+                keyboard.remove_hotkey(self._palette_hotkey_handle)
+            except (KeyError, ValueError):
+                pass
+            self._palette_hotkey_handle = None
+
     def _quit(self, icon=None, item=None):
+        self._unregister_palette_hotkey()
         self.engine.stop()
         if self.icon:
             self.icon.stop()
@@ -157,6 +174,7 @@ class App:
 
     def _quit_from_ui(self):
         """메인 창의 '종료' 버튼에서 호출 (이미 메인 스레드)."""
+        self._unregister_palette_hotkey()
         self.engine.stop()
         if self.icon:
             self.icon.stop()
@@ -165,6 +183,11 @@ class App:
     def _update_icon(self):
         if self.icon:
             self.icon.icon = make_icon_image(self.store.settings.get("enabled", True))
+
+    def _on_expand(self, abbr, expanded_text):
+        """Engine이 확장(팔레트 삽입 포함)을 마칠 때마다 부르는 콜백 — 별도
+        스레드에서 호출되므로 HudToast.show가 알아서 메인 스레드로 넘긴다."""
+        self.hud.show(abbr, expanded_text)
 
     # ---------- 자동 업데이트 ----------
     def _check_for_updates(self):
@@ -212,9 +235,21 @@ class App:
             pystray.MenuItem("종료", self._quit),
         )
 
+    def _register_palette_hotkey(self):
+        """전역 단축키(기본 Ctrl+;)로 어디서든 커맨드 팔레트를 열 수 있게 한다.
+        Engine의 keyboard.hook()과는 독립된 keyboard 라이브러리 자체의 핫키
+        기능이라 서로 간섭하지 않는다. 콜백은 keyboard 라이브러리의 처리
+        스레드에서 불리므로 root.after로 메인 스레드에 넘긴다."""
+        try:
+            self._palette_hotkey_handle = keyboard.add_hotkey(
+                PALETTE_HOTKEY, lambda: self.root.after(0, self.palette.toggle))
+        except Exception as e:
+            print(f"[app] 커맨드 팔레트 단축키({PALETTE_HOTKEY}) 등록 실패: {e}")
+
     def run(self):
         # 엔진 후크 시작
         self.engine.start()
+        self._register_palette_hotkey()
 
         # 트레이 아이콘 (별도 스레드)
         self.icon = pystray.Icon(

@@ -520,7 +520,7 @@ class SelfEventMonitor:
 class Engine:
     def __init__(self, store, on_expand=None):
         self.store = store
-        self.on_expand = on_expand  # 확장 발생 시 콜백(통계/알림용), 선택
+        self.on_expand = on_expand  # 확장 발생 시 콜백(abbr, expanded_text) — HUD 토스트 등에 사용
         self.buffer = ""
         self._buffer_counts = []    # buffer와 길이가 항상 같음. buffer[i]가 실제로
                                      # 몇 번의 물리 keydown(자동반복 포함)에 대응하는지.
@@ -627,6 +627,18 @@ class Engine:
             self._shift = self._ctrl = self._alt = False
             self.buffer = ""
             self._buffer_counts = []
+
+    def insert_text(self, abbr, text):
+        """커맨드 팔레트 등, 실제로 약어를 타이핑하지 않고 직접 골라서 삽입할 때
+        쓰는 공개 진입점. 지울 게 없다는 점(backspace 0개, trigger_vk 없음)만
+        다를 뿐 `_expand()`의 나머지 안전장치(수정키 대기, IME 조합 확인, 포커스/
+        중단 감지, on_expand 콜백)를 전부 그대로 재사용한다 — 별도로 구현하면
+        이 안전장치들을 두 곳에서 따로 유지보수해야 하는 위험이 생긴다.
+
+        호출 시점에 실제로 포커스된 곳이 삽입 대상이 된다 — 팔레트 창 자체가
+        아니라 사용자가 원래 작업 중이던 창에 포커스를 되돌려놓은 뒤 불러야 한다.
+        """
+        self._expand(abbr, text, delimiter=None, abbr_real_count=0, delim_real_count=0, trigger_vk=0)
 
     # ---------- 워치독: 보조 물리입력 감시 후크 상태를 주기적으로 재확인/복구 ----------
     def _start_watchdog(self):
@@ -998,7 +1010,7 @@ class Engine:
 
             threading.Thread(
                 target=self._send_stages_and_finish,
-                args=(stages, gen_at_start, start_context, abbr),
+                args=(stages, gen_at_start, start_context, abbr, expanded),
                 daemon=True,
             ).start()
         except Exception:
@@ -1033,7 +1045,7 @@ class Engine:
         with self._lock:
             return self._generation != gen_at_start
 
-    def _send_stages_and_finish(self, stages, gen_at_start, start_context, abbr):
+    def _send_stages_and_finish(self, stages, gen_at_start, start_context, abbr, expanded_text):
         """백그라운드 스레드에서 단계별로 전송한다.
 
         각 단계를 보내기 직전마다 generation과 대상 컨텍스트(foreground 창 +
@@ -1092,7 +1104,7 @@ class Engine:
 
             if self.on_expand:
                 try:
-                    self.on_expand(abbr)
+                    self.on_expand(abbr, expanded_text)
                 except Exception:
                     pass
         except Exception:

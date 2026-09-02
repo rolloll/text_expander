@@ -49,6 +49,8 @@ HELP_TEXT_KO = """Brevia 사용법 (한국어)
    실행할지 여부를 관리할 수 있습니다.
 8. 각 스니펫 오른쪽의 스위치로 개별 약어만 켜고 끌 수 있습니다(삭제하지 않고 잠시
    비활성화).
+9. 약어를 잊었으면 어디서든 Ctrl+; 를 눌러 빠른 삽입 창을 열고, 약어·설명·내용으로
+   검색해 Enter나 클릭으로 바로 삽입하세요. Esc로 닫습니다.
 
 동적 확장: 확장 텍스트에 {date}, {time}, {clipboard}, {cursor}, {nl} 을 넣으면 실제로
 입력되는 순간의 값으로 자동 채워집니다."""
@@ -69,6 +71,8 @@ HELP_TEXT_EN = """Brevia — Quick Guide (English)
    trigger mode, and whether the app launches automatically when Windows starts.
 8. Each snippet has its own switch on the right to turn just that one on or off
    without deleting it.
+9. Forgot an abbreviation? Press Ctrl+; anywhere to open quick insert, search by
+   abbreviation/note/text, and press Enter or click to insert. Esc closes it.
 
 Dynamic placeholders: put {date}, {time}, {clipboard}, {cursor}, or {nl} inside your
 expansion text and they'll be filled in automatically at the moment of expansion."""
@@ -222,11 +226,12 @@ class SettingsWindow:
     다른 스레드에서 open()을 호출할 때는 root.after로 넘겨 사용한다.
     """
 
-    def __init__(self, root, store, on_change=None, on_quit=None):
+    def __init__(self, root, store, on_change=None, on_quit=None, on_open_palette=None):
         self.root = root
         self.store = store
         self.on_change = on_change
         self.on_quit = on_quit      # 완전 종료 콜백 (메인 스레드에서 호출됨)
+        self.on_open_palette = on_open_palette  # "빠른 삽입" 행의 "열어 보기" 버튼용
         self.win = None
         self.cur_lang = None       # 현재 선택된 언어
         self.editing_abbr = None   # 편집 중 항목의 원래 약어
@@ -512,6 +517,10 @@ class SettingsWindow:
         self.case_switch = ToggleSwitch(c, value=self.store.settings.get("match_case", True),
                                          command=self._toggle_match_case, bg=theme.BG)
         self.case_switch.pack()
+
+        c = row("빠른 삽입 (Ctrl+;)", "약어를 잊었을 때 어떤 창에서든 검색해 넣습니다")
+        if self.on_open_palette:
+            _flat_button(c, "열어 보기", self.on_open_palette).pack()
 
         section("시스템")
 
