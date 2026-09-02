@@ -12,7 +12,7 @@ import sys
 import winreg
 
 _RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
-_VALUE_NAME = "TextExpander"
+_VALUE_NAME = "Brevia"
 
 
 def _startup_command():

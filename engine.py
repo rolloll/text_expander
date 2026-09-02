@@ -597,7 +597,7 @@ class Engine:
                 f"없습니다.\n({exc})\n\n"
                 "다른 보안 소프트웨어가 저수준 입력 후크를 차단하고 있는지 확인해 "
                 "주세요.",
-                "Text Expander", 0x10)  # MB_ICONERROR
+                "Brevia", 0x10)  # MB_ICONERROR
             return False
 
     def _rollback_hooks(self, installed):
@@ -1027,7 +1027,7 @@ class Engine:
             self.store.set_setting("enabled", False)
         except OSError:
             pass
-        user32.MessageBoxW(0, message, "Text Expander", 0x30)  # MB_ICONWARNING
+        user32.MessageBoxW(0, message, "Brevia", 0x30)  # MB_ICONWARNING
 
     def _generation_changed(self, gen_at_start):
         with self._lock:

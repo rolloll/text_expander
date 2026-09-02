@@ -22,9 +22,9 @@ python app.py
 `build.bat`을 실행하면 자동으로:
 1. **버전 번호를 1 증가**시킵니다 (`VERSION` 파일, `MAJOR.MINOR.BUILD` 형식, 예: `1.0.5`).
    이 번호는 exe 파일 속성(우클릭 → 속성 → 자세히 → 파일 버전)과 프로그램 창 제목
-   (`Text Expander v1.0.5`)에 표시됩니다.
-2. `dist\TextExpander.exe`를 새로 빌드합니다(PyInstaller, 단일 파일).
-3. exe + README.md를 묶어 `releases\TextExpander-v<버전>.zip`으로 압축합니다.
+   (`Brevia v1.0.5`)에 표시됩니다.
+2. `dist\Brevia.exe`를 새로 빌드합니다(PyInstaller, 단일 파일).
+3. exe + README.md를 묶어 `releases\Brevia-v<버전>.zip`으로 압축합니다.
 4. 오래된 릴리스 zip은 최근 3개만 남기고 자동 정리합니다.
 
 버전을 크게 올리고 싶으면(예: 1.0.x → 1.1.0) `VERSION` 파일을 원하는 값으로 직접 고쳐두고
@@ -34,7 +34,7 @@ python app.py
 `_version.py`, `version_info.txt`, `dist\`, `build\`, `releases\*.zip`.
 
 exe가 실행 중이면 PyInstaller가 파일을 덮어쓸 수 없으므로, 빌드 전에 실행 중인
-`TextExpander.exe`를 먼저 종료해야 합니다.
+`Brevia.exe`를 먼저 종료해야 합니다.
 
 ## 배포 시 고려사항 (서명 / SmartScreen)
 exe는 기본적으로 **서명되지 않은 상태**로 빌드됩니다. 배포 대상과 채널에 따라 아래를
@@ -59,7 +59,7 @@ $cert = New-SelfSignedCertificate -Type CodeSigningCert `
   -Subject "CN=Your Company" -CertStoreLocation "Cert:\CurrentUser\My"
 
 # 2) exe에 서명 (signtool은 Windows SDK에 포함됨)
-signtool sign /fd SHA256 /sha1 $cert.Thumbprint dist\TextExpander.exe
+signtool sign /fd SHA256 /sha1 $cert.Thumbprint dist\Brevia.exe
 
 # 3) 이 인증서를 배포 대상 PC들의 "신뢰할 수 있는 루트 인증 기관" 저장소에
 #    미리 설치해둬야 경고가 사라집니다 (사내 GPO로 일괄 배포 권장).

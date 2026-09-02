@@ -42,11 +42,11 @@ def _write_pyinstaller_version_info(major, minor, build, version_str):
         kids=[
             StringFileInfo([StringTable("040904B0", [
                 StringStruct("CompanyName", "Your Company"),
-                StringStruct("FileDescription", "Text Expander"),
+                StringStruct("FileDescription", "Brevia"),
                 StringStruct("FileVersion", version_str),
-                StringStruct("InternalName", "TextExpander"),
-                StringStruct("OriginalFilename", "TextExpander.exe"),
-                StringStruct("ProductName", "Text Expander"),
+                StringStruct("InternalName", "Brevia"),
+                StringStruct("OriginalFilename", "Brevia.exe"),
+                StringStruct("ProductName", "Brevia"),
                 StringStruct("ProductVersion", version_str),
             ])]),
             VarFileInfo([VarStruct("Translation", [1033, 1200])]),

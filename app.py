@@ -1,4 +1,4 @@
-"""Text Expander 메인 실행 파일.
+"""Brevia 메인 실행 파일.
 
 구성
 ----
@@ -44,7 +44,7 @@ def _apply_default_font(root):
 # Global\ 을 사용해 같은 컴퓨터의 다른 원격 데스크톱/터미널 세션에서 실행해도
 # 중복 인스턴스를 막는다 (Local\ 은 현재 세션에만 적용되어, exe 옆 공유 JSON 파일을
 # RDP 세션별로 따로 열게 되는 문제가 있었다).
-MUTEX_NAME = "Global\\Feelyeon.TextExpander.SingleInstance"
+MUTEX_NAME = "Global\\Feelyeon.Brevia.SingleInstance"
 ERROR_ALREADY_EXISTS = 183
 
 kernel32 = ctypes.windll.kernel32
@@ -57,7 +57,7 @@ kernel32.CloseHandle.restype = ctypes.c_bool
 
 def notify_error(message):
     """어느 스레드에서나(트레이 콜백 포함) 안전하게 오류를 알리는 팝업."""
-    user32.MessageBoxW(0, message, "Text Expander", 0x10)  # MB_ICONERROR
+    user32.MessageBoxW(0, message, "Brevia", 0x10)  # MB_ICONERROR
 
 
 def _acquire_single_instance():
@@ -75,9 +75,9 @@ def _acquire_single_instance():
         kernel32.CloseHandle(mutex)  # 이 프로세스에서는 쓸 일이 없는 핸들이므로 즉시 반환
         user32.MessageBoxW(
             0,
-            "Text Expander가 이미 실행 중입니다.\n"
+            "Brevia가 이미 실행 중입니다.\n"
             "트레이(시계 옆 ∧ 화살표)에서 아이콘을 찾아 사용하세요.",
-            "Text Expander", 0x40)  # MB_ICONINFORMATION
+            "Brevia", 0x40)  # MB_ICONINFORMATION
         return False
     return True
 
@@ -89,9 +89,12 @@ def make_icon_image(enabled=True):
     d = ImageDraw.Draw(img)
     bg = (46, 125, 209) if enabled else (140, 140, 140)  # 켜짐=파랑, 꺼짐=회색
     d.rounded_rectangle([4, 4, size - 4, size - 4], radius=12, fill=bg)
-    # 가운데 'T' 글자 느낌 (가로 + 세로 막대)
-    d.rectangle([18, 18, 46, 26], fill="white")
-    d.rectangle([28, 26, 36, 48], fill="white")
+    # 가운데 'B' 글자 느낌 (세로 막대 + 위아래 볼록한 덩어리, 안쪽은 배경색으로 파서 구멍 표현)
+    d.rectangle([20, 16, 28, 48], fill="white")
+    d.rounded_rectangle([24, 16, 44, 31], radius=7, fill="white")
+    d.rounded_rectangle([24, 31, 46, 48], radius=8, fill="white")
+    d.rounded_rectangle([30, 19, 40, 28], radius=4, fill=bg)
+    d.rounded_rectangle([30, 34, 42, 45], radius=5, fill=bg)
     return img
 
 
@@ -173,9 +176,9 @@ class App:
 
         # 트레이 아이콘 (별도 스레드)
         self.icon = pystray.Icon(
-            "text_expander",
+            "brevia",
             icon=make_icon_image(self.store.settings.get("enabled", True)),
-            title="Text Expander",
+            title="Brevia",
             menu=self._build_menu(),
         )
         self.icon.run_detached()

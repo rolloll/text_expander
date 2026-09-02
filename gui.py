@@ -18,7 +18,7 @@ MAX_ABBR_LEN = 60
 # 기호로 시작하지 않는 순수 영문/숫자 약어는 한글 IME 조합 중 오작동 가능성이 있음
 _UNSAFE_ABBR_RE = re.compile(r"^[A-Za-z0-9]+$")
 
-HELP_TEXT_KO = """Text Expander 사용법 (한국어)
+HELP_TEXT_KO = """Brevia 사용법 (한국어)
 
 1. 약어 등록: [스니펫] 탭에서 '새 항목'을 누르고 약어와 확장 텍스트를 입력한 뒤
    '저장'을 누르세요.
@@ -34,7 +34,7 @@ HELP_TEXT_KO = """Text Expander 사용법 (한국어)
 동적 확장: 확장 텍스트에 {date}, {time}, {clipboard}, {cursor}, {nl} 을 넣으면 실제로
 입력되는 순간의 값으로 자동 채워집니다."""
 
-HELP_TEXT_EN = """Text Expander — Quick Guide (English)
+HELP_TEXT_EN = """Brevia — Quick Guide (English)
 
 1. Add an abbreviation: on the [Snippets] tab, click "New", fill in the abbreviation
    and the text it should expand to, then click "Save".
@@ -93,7 +93,7 @@ class SettingsWindow:
     # ---------------- UI 구성 ----------------
     def _build(self):
         self.win = tk.Toplevel(self.root)
-        title = f"Text Expander v{__version__}" if __version__ else "Text Expander"
+        title = f"Brevia v{__version__}" if __version__ else "Brevia"
         self.win.title(title)
         self.win.geometry("780x620")
         self.win.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -551,7 +551,7 @@ class SettingsWindow:
 
     def _quit_app(self):
         if messagebox.askyesno("프로그램 종료",
-                               "Text Expander를 완전히 종료할까요?\n"
+                               "Brevia를 완전히 종료할까요?\n"
                                "종료하면 텍스트 대치가 더 이상 동작하지 않습니다.",
                                parent=self.win):
             if self.on_quit:

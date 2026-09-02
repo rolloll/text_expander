@@ -11,7 +11,7 @@
 ---------
 기본적으로 실행 파일(exe)/스크립트와 같은 폴더에 저장한다(휴대용 사용을 위해 사용자가
 명시적으로 요청한 방식). 다만 Program Files 등 쓰기 권한이 없는 폴더에 설치된 경우
-%LOCALAPPDATA%\\TextExpander 로 자동 폴백한다.
+%LOCALAPPDATA%\\Brevia 로 자동 폴백한다.
 
 일관성 원칙 (write-before-commit)
 ---------------------------------
@@ -66,7 +66,7 @@ def _default_base_dir():
 
 def _appdata_fallback_dir():
     root = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    d = os.path.join(root, "TextExpander")
+    d = os.path.join(root, "Brevia")
     os.makedirs(d, exist_ok=True)
     return d
 
@@ -79,7 +79,7 @@ def _resolve_base_dir():
     """
     candidate = _default_base_dir()
     try:
-        fd, probe_path = tempfile.mkstemp(prefix=".textexpander-write-test-", dir=candidate)
+        fd, probe_path = tempfile.mkstemp(prefix=".brevia-write-test-", dir=candidate)
         os.close(fd)
         os.unlink(probe_path)
         return candidate
