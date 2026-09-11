@@ -857,7 +857,14 @@ class SettingsWindow:
         text_cell = tk.Frame(row, bg=row_bg)
         text_cell.pack(side="left", fill="x", expand=True, padx=(0, 8))
         self._bind_scroll(text_cell)
-        lbl_text = tk.Label(text_cell, text=preview, bg=row_bg, fg=fg_text, font=self.font_note, anchor="w")
+        # width=1: Label의 기본 자연 폭은 text 내용 길이를 따라가므로, preview가 길면
+        # (예: ';event') 아직 잘라내기 전인 이 시점에 label이 아주 넓은 폭을 요구해
+        # text_cell(및 그 부모 row)의 요구 폭이 함께 부풀고, 그 여파로 뒤에 배치되는
+        # toggle_holder가 보이는 영역 밖으로 밀려나 잘리는 문제가 있었다. width=1로
+        # 자연 폭 요구를 최소화해두면 실제 표시 폭은 fill/expand로 그대로 채워지되,
+        # 레이아웃 계산에는 텍스트 길이가 영향을 주지 않는다.
+        lbl_text = tk.Label(text_cell, text=preview, bg=row_bg, fg=fg_text, font=self.font_note,
+                              anchor="w", width=1)
         lbl_text.pack(fill="both", expand=True)
         # 확장 텍스트 칸은 창 폭에 따라 남는 공간이 계속 바뀌므로, 실제로 그려진 뒤의
         # 칸 폭을 기준으로 한 번 더 잘라낸다(Configure 시점엔 아직 폭이 0이라 미리
